@@ -6,22 +6,31 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.Properties;
+import java.util.concurrent.locks.Lock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import com.google.common.util.concurrent.Striped;
 import org.apache.commons.codec.binary.Hex;
 
 /**
  * A simple file store that stores blobs in a directory layout comparable to
  * GIT's objects folder.
+ * Mutations are coordinated per key within this JVM; atomic moves are used
+ * where supported. Separate processes are not coordinated.
  */
 public class FileStore {
 	private static final int DIR_LEVELS = 3;
+	private static final Striped<Lock> KEY_LOCKS = Striped.lock(64);
+	private static final Striped<Lock> DIRECTORY_LOCKS = Striped.lock(64);
 	private static final Pattern KEY_PATTERN = Pattern
 			.compile("(md5|sha1|sha256)-([0-9a-f]{32,})");
 
@@ -33,7 +42,7 @@ public class FileStore {
 
 	protected String computeKey(InputStream in, long length) throws Exception {
 		MessageDigest digest = MessageDigest.getInstance("SHA-1");
-		try {
+		try (in) {
 			int n = 0;
 			byte[] buffer = new byte[8192];
 			while (n != -1) {
@@ -42,11 +51,8 @@ public class FileStore {
 					digest.update(buffer, 0, n);
 				}
 			}
-		} finally {
-			in.close();
 		}
-		return new StringBuilder("sha1").append("-")
-				.append(Hex.encodeHex(digest.digest())).toString();
+		return "sha1" + "-" + String.valueOf(Hex.encodeHex(digest.digest()));
 	}
 
 	/**
@@ -58,21 +64,35 @@ public class FileStore {
 	 *         <code>false</code>.
 	 */
 	public boolean delete(String key) throws IOException {
-		Path path = pathForKey(key);
-		if (Files.isRegularFile(path) && Files.deleteIfExists(path)) {
-			for (int i = 0; i < DIR_LEVELS; i++) {
-				path = path.getParent();
-				DirectoryStream<?> ds = Files.newDirectoryStream(path);
-				boolean nonempty = ds.iterator().hasNext();
-				ds.close();
-				if (nonempty) {
-					break;
+		Lock keyLock = keyLock(key);
+		keyLock.lock();
+		try {
+			Path path = pathForKey(key);
+			if (Files.isRegularFile(path) && Files.deleteIfExists(path)) {
+				Files.deleteIfExists(metaDataPath(path));
+				Lock directoryLock = directoryLock();
+				directoryLock.lock();
+				try {
+					for (int i = 0; i < DIR_LEVELS; i++) {
+						path = path.getParent();
+						boolean nonempty;
+						try (DirectoryStream<?> ds = Files.newDirectoryStream(path)) {
+							nonempty = ds.iterator().hasNext();
+						}
+						if (nonempty) {
+							break;
+						}
+						Files.deleteIfExists(path);
+					}
+				} finally {
+					directoryLock.unlock();
 				}
-				Files.delete(path);
+				return true;
 			}
-			return true;
+			return false;
+		} finally {
+			keyLock.unlock();
 		}
-		return false;
 	}
 
 	/**
@@ -98,9 +118,9 @@ public class FileStore {
 		Path metaPath = metaDataPath(pathForKey(key));
 		Properties properties = new Properties();
 		if (Files.exists(metaPath)) {
-			try {
-				properties.load(new BufferedInputStream(Files
-						.newInputStream(metaPath)));
+			try (InputStream in = new BufferedInputStream(
+					Files.newInputStream(metaPath))) {
+				properties.load(in);
 			} catch (IOException e) {
 				// ignore
 			}
@@ -109,11 +129,11 @@ public class FileStore {
 	}
 
 	/**
-	 * Returns the path of the properties file with meta-data about the given
+	 * Returns the path of the properties file with metadata about the given
 	 * file denoted by <code>path</code>.
 	 * 
 	 * @param path
-	 *            The path which should be described with meta-data.
+	 *            The path which should be described with metadata.
 	 * @return The path of a properties file.
 	 */
 	protected Path metaDataPath(Path path) {
@@ -158,22 +178,36 @@ public class FileStore {
 	}
 
 	/**
-	 * Store meta-data for a object denoted by <code>key</code>.
+	 * Store metadata for an object denoted by <code>key</code>.
 	 * 
 	 * @param key
 	 *            The key of a stored object.
 	 * @param properties
-	 *            Meta-data for a stored object.
+	 *            Metadata for a stored object.
 	 * @throws IOException
-	 *             If meta-data could not be stored to a file.
+	 *             If metadata could not be stored to a file.
 	 */
 	public void setProperties(String key, Properties properties)
 			throws IOException {
-		Path metaPath = metaDataPath(pathForKey(key));
-		// override with existing properties
-		properties.putAll(getProperties(key));
-		properties.store(
-				new BufferedOutputStream(Files.newOutputStream(metaPath)), "");
+		Lock keyLock = keyLock(key);
+		keyLock.lock();
+		try {
+			Path metaPath = metaDataPath(pathForKey(key));
+			// Preserve existing properties when keys overlap.
+			properties.putAll(getProperties(key));
+			Path temp = createTempFile(metaPath);
+			try {
+				try (OutputStream out = new BufferedOutputStream(
+						Files.newOutputStream(temp))) {
+					properties.store(out, "");
+				}
+				publish(temp, metaPath);
+			} finally {
+				Files.deleteIfExists(temp);
+			}
+		} finally {
+			keyLock.unlock();
+		}
 	}
 
 	/**
@@ -192,8 +226,6 @@ public class FileStore {
 	 * 
 	 * @param data
 	 *            The data that should be stored.
-	 * @param extension
-	 *            The file extension for the data.
 	 * @return A key for the stored file.
 	 */
 	public String store(byte[] data) throws IOException {
@@ -203,14 +235,25 @@ public class FileStore {
 		} catch (Exception e) {
 			throw new IOException("Unable to compute hash for data.", e);
 		}
-		Path target = pathForKey(key);
-		if (Files.exists(target)) {
-			// assume that contents are identical
-			return key;
-		}
-		Files.createDirectories(target.getParent());
-		try (OutputStream os = Files.newOutputStream(target)) {
-			os.write(data, 0, data.length);
+		Lock keyLock = keyLock(key);
+		keyLock.lock();
+		try {
+			Path target = pathForKey(key);
+			if (Files.exists(target)) {
+				// assume that contents are identical
+				return key;
+			}
+			Path temp = createTempFile(target);
+			try {
+				try (OutputStream os = Files.newOutputStream(temp)) {
+					os.write(data, 0, data.length);
+				}
+				publish(temp, target);
+			} finally {
+				Files.deleteIfExists(temp);
+			}
+		} finally {
+			keyLock.unlock();
 		}
 		return key;
 	}
@@ -232,21 +275,83 @@ public class FileStore {
 		} catch (Exception e) {
 			throw new IOException("Unable to compute hash for file: " + file, e);
 		}
-		Path target = pathForKey(key);
-		if (Files.exists(target)) {
-			// assume that contents are identical
-			return key;
-		}
-		Files.createDirectories(target.getParent());
-		if (move) {
-			try {
-				Files.move(file, target);
+		Lock keyLock = keyLock(key);
+		keyLock.lock();
+		try {
+			Path target = pathForKey(key);
+			if (Files.exists(target)) {
+				// assume that contents are identical
 				return key;
-			} catch (Exception e) {
-				// ignore and try to copy file
+			}
+			if (move) {
+				Lock directoryLock = directoryLock();
+				directoryLock.lock();
+				try {
+					Files.createDirectories(target.getParent());
+					if (Files.getFileStore(file).equals(
+							Files.getFileStore(target.getParent()))) {
+						try {
+							Files.move(file, target, StandardCopyOption.ATOMIC_MOVE);
+							return key;
+						} catch (AtomicMoveNotSupportedException e) {
+							// Fall back to a temporary copy and atomic publication.
+						}
+					}
+				} finally {
+					directoryLock.unlock();
+				}
+			}
+			Path temp = createTempFile(target);
+			try {
+				Files.copy(file, temp, StandardCopyOption.REPLACE_EXISTING);
+				publish(temp, target);
+				if (move) {
+					Files.delete(file);
+				}
+			} finally {
+				Files.deleteIfExists(temp);
+			}
+		} finally {
+			keyLock.unlock();
+		}
+		return key;
+	}
+
+	private Lock keyLock(String key) {
+		return KEY_LOCKS.get(rootKey() + "\0" + key);
+	}
+
+	private Lock directoryLock() {
+		return DIRECTORY_LOCKS.get(rootKey());
+	}
+
+	private String rootKey() {
+		return root.toAbsolutePath().normalize().toString();
+	}
+
+	private Path createTempFile(Path target) throws IOException {
+		Lock lock = directoryLock();
+		lock.lock();
+		try {
+			Files.createDirectories(target.getParent());
+			return Files.createTempFile(target.getParent(),
+					target.getFileName().toString() + ".", ".tmp");
+		} finally {
+			lock.unlock();
+		}
+	}
+
+	private void publish(Path temp, Path target) throws IOException {
+		try {
+			Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
+		} catch (AtomicMoveNotSupportedException e) {
+			try {
+				Files.move(temp, target);
+			} catch (FileAlreadyExistsException alreadyExists) {
+				if (!Files.exists(target)) {
+					throw alreadyExists;
+				}
 			}
 		}
-		Files.copy(file, target);
-		return key;
 	}
 }

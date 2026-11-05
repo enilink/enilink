@@ -10,6 +10,9 @@ import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import net.enilink.platform.core.blobs.FileStore;
 
@@ -17,6 +20,33 @@ import org.junit.Assert;
 import org.junit.Test;
 
 public class FileStoreTest {
+	@Test
+	public void concurrentStoreTest() throws Exception {
+		final Path root = Files.createTempDirectory("filestore-concurrent-test");
+		final byte[] data = "shared blob".getBytes(Charset.forName("UTF-8"));
+		ExecutorService executor = Executors.newFixedThreadPool(8);
+		try {
+			List<Future<String>> futures = new ArrayList<>();
+			for (int i = 0; i < 32; i++) {
+				futures.add(executor.submit(() -> new FileStore(root).store(data)));
+			}
+			String key = futures.get(0).get();
+			for (Future<String> future : futures) {
+				Assert.assertEquals(key, future.get());
+			}
+			try (DataInputStream in = new DataInputStream(
+					new FileStore(root).openStream(key))) {
+				byte[] stored = new byte[data.length];
+				in.readFully(stored);
+				Assert.assertArrayEquals(data, stored);
+			}
+			Assert.assertTrue(new FileStore(root).delete(key));
+		} finally {
+			executor.shutdownNow();
+			Files.deleteIfExists(root);
+		}
+	}
+
 	@Test
 	public void simpleStoreTest() throws IOException {
 		final Path root = Files.createTempDirectory("filestore-test");
