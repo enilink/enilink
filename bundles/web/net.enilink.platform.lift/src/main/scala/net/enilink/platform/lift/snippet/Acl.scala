@@ -36,7 +36,7 @@ object Acl {
               <span rel="acl:agent" resource={ agentVar }>
                 <span data-pattern={ s"$agentVar <http://xmlns.com/foaf/0.1/member>* ?currentUser" }/>
               </span>
-              <!-- use may belong to a agent class -->
+              <!-- user may belong to a agent class -->
               <span rel="acl:agentClass">
                 <span rev="rdf:type" resource="?currentUser"/>
               </span>
