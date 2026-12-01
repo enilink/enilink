@@ -306,6 +306,46 @@ public class SecureModelSetTest {
 
 	}
 
+	@Test
+	public void testLocalAclsOfOtherAgentsDoNotApply() {
+		final URI alicesClass = URIs.createURI("resource:alices-class");
+		final URI bobsOwnedClass = URIs.createURI("resource:bobs-owned-class");
+		Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT,
+				() -> {
+					IEntityManager em = model1.getManager();
+					// only alice may write this resource
+					em.createNamed(alicesClass, Class.class);
+					createAcl(em, alice, alicesClass, WEBACL.MODE_WRITE);
+					// bob owns this resource
+					em.createNamed(bobsOwnedClass, Class.class);
+					em.add(new Statement(bobsOwnedClass, WEBACL.PROPERTY_OWNER,
+							bob));
+					return null;
+				});
+
+		Subject.callAs(SecurityUtil.subjectForUser(carl),
+				() -> {
+					IEntityManager em = model1.getManager();
+					// carl has only WriteRestricted on model1 and no ACL for
+					// alicesClass, so this should fail
+					try {
+						em.add(new Statement(alicesClass, RDFS.PROPERTY_LABEL,
+								"Changed by carl"));
+						Assert.fail("carl must not write a resource that only alice may write.");
+					} catch (KommaException ignored) {
+					}
+					// carl is not the owner of bobsOwnedClass, so this should
+					// fail as well
+					try {
+						em.add(new Statement(bobsOwnedClass,
+								RDFS.PROPERTY_LABEL, "Changed by carl"));
+						Assert.fail("carl must not write a resource owned by bob.");
+					} catch (KommaException ignored) {
+					}
+					return null;
+				});
+	}
+
 	List<IReference> addList(IEntityManager em, IReference subject,
 	                         IReference property) {
 		List<IReference> items = new ArrayList<>();

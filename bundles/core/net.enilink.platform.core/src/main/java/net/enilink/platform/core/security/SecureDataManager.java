@@ -153,7 +153,7 @@ public class SecureDataManager extends DelegatingDataManager {
 		Set<IReference> aclModes(IReference resource) {
 			IDataManagerQuery<?> aclQuery = createQuery(
 					SecurityUtil.QUERY_ACLMODE, "base:", false, contexts);
-			aclQuery.setParameter("target", resource).setParameter("user",
+			aclQuery.setParameter("target", resource).setParameter("agent",
 					userId);
 			return aclQuery.evaluate().mapWith(new IMap<Object, IReference>() {
 				@Override
@@ -421,10 +421,6 @@ public class SecureDataManager extends DelegatingDataManager {
 				// Is this correct?
 				return WriteMode.MODIFY;
 			}
-			IDataManagerQuery<?> aclQuery = createQuery(
-					SecurityUtil.QUERY_ACLMODE, "base:", false, contexts);
-			aclQuery.setParameter("target", resource).setParameter("user",
-					userId);
 			Set<?> modes = aclModes(resource);
 			if (modes.contains(WEBACL.MODE_CONTROL)
 					|| modes.contains(WEBACL.MODE_WRITE)) {
