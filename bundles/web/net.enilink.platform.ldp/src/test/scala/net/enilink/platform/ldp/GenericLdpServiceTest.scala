@@ -111,6 +111,20 @@ class GenericLdpServiceTest {
   def header(resp: Box[BasicResponse], name: String): List[String] =
     resp.toList.flatMap(_.headers).collect { case (k, v) if k.equalsIgnoreCase(name) => v }
 
+  /** Exactly one Content-Type header with the given media type. */
+  def assertContentType(resp: Box[BasicResponse], mediaType: String): Unit = {
+    val contentTypes = header(resp, "Content-Type")
+    assertEquals(1, contentTypes.size, contentTypes.toString)
+    assertTrue(contentTypes.head.startsWith(mediaType), contentTypes.toString)
+  }
+
+  /** Each type link is sent only once. */
+  def assertDistinctTypeLinks(resp: Box[BasicResponse]): Unit = {
+    val typeLinks = header(resp, "Link").flatMap(_.split(",\\s*")).filter(_.contains("rel=type"))
+    assertTrue(typeLinks.nonEmpty)
+    assertEquals(typeLinks.distinct, typeLinks)
+  }
+
   def assertReadOnlyAllow(resp: Box[BasicResponse]): Unit = {
     assertEquals(List("OPTIONS, HEAD, GET"), header(resp, "Allow"))
     assertTrue(header(resp, "Accept-Post").isEmpty)
@@ -126,6 +140,8 @@ class GenericLdpServiceTest {
     assertTrue(body.contains("ldp:contains"), body)
     assertTrue(body.contains(ldpUrl("model" -> modelUri.toString)), body)
     assertTrue(header(resp, "Link").exists(_.contains(LDP.TYPE_BASICCONTAINER.toString)))
+    assertContentType(resp, "text/turtle")
+    assertDistinctTypeLinks(resp)
     // members are documents about the models
     assertTrue(body.contains(primaryTopic), body)
     assertTrue(body.contains(s"<$modelUri>"), body)
@@ -177,6 +193,8 @@ class GenericLdpServiceTest {
     assertFalse(body.contains("<urn:s2>"), body)
     assertTrue(header(resp, "Link").exists(_.contains(LDP.TYPE_RDFSOURCE.toString)))
     assertTrue(header(resp, "Link").exists(_.contains(describesLink(s1))), header(resp, "Link").toString)
+    assertContentType(resp, "text/turtle")
+    assertDistinctTypeLinks(resp)
     assertTrue(header(resp, "ETag").nonEmpty)
     // the LDP resource is a document whose primary topic is the original resource
     val self = ldpUrl("model" -> modelUri.toString, "resource" -> s1.toString)
@@ -192,6 +210,7 @@ class GenericLdpServiceTest {
     val body = resp.map(responseToString).getOrElse("")
     assertEquals(200, resp.map(_.code).getOrElse(-1), body)
     assertTrue(body.matches("(?s).*\"@id\"\\s*:\\s*\"urn:s1\".*"), body)
+    assertContentType(resp, "application/ld+json")
   }
 
   @Test
@@ -222,6 +241,7 @@ class GenericLdpServiceTest {
         body_=("<urn:x> <urn:p> <urn:o> .", "text/turtle")
       })
       assertEquals(405, resp.map(_.code).getOrElse(-1), m)
+      assertContentType(resp, "text/plain")
       assertReadOnlyAllow(resp)
     }
   }
