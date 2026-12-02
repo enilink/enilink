@@ -74,6 +74,12 @@ class GenericLdpServiceTest {
   import GenericLdpServiceTest.*
 
   val baseUrl = "http://foo.com/ldp/"
+  val primaryTopic = "<http://xmlns.com/foaf/0.1/primaryTopic>"
+
+  def describesLink(topic: URI) = s"""<$topic>; rel="describes""""
+
+  def assertNoSameAs(body: String): Unit =
+    assertFalse(body.contains("sameAs") || body.contains("http://www.w3.org/2002/07/owl#"), body)
 
   def toReq(httpRequest: HttpServletRequest): Req =
     Req(new HTTPRequestServlet(httpRequest, null), Nil, System.nanoTime)
@@ -120,6 +126,12 @@ class GenericLdpServiceTest {
     assertTrue(body.contains("ldp:contains"), body)
     assertTrue(body.contains(ldpUrl("model" -> modelUri.toString)), body)
     assertTrue(header(resp, "Link").exists(_.contains(LDP.TYPE_BASICCONTAINER.toString)))
+    // members are documents about the models
+    assertTrue(body.contains(primaryTopic), body)
+    assertTrue(body.contains(s"<$modelUri>"), body)
+    assertNoSameAs(body)
+    // the root container itself doesn't describe anything
+    assertFalse(header(resp, "Link").exists(_.contains("rel=\"describes\"")))
     assertReadOnlyAllow(resp)
   }
 
@@ -134,6 +146,13 @@ class GenericLdpServiceTest {
     }
     // blank nodes are not addressable and must not be listed as members
     assertEquals(2, "resource=[^>]*".r.findAllIn(body).toSet.size, body)
+    // the container and its members are linked to what they describe
+    assertTrue(body.contains(primaryTopic), body)
+    for (s <- List(modelUri, s1, s2)) assertTrue(body.contains(s"<$s>"), body)
+    assertNoSameAs(body)
+    assertTrue(header(resp, "Link").exists(_.contains(describesLink(modelUri))), header(resp, "Link").toString)
+    // type links are kept in the same header
+    assertTrue(header(resp, "Link").exists(_.contains(LDP.TYPE_BASICCONTAINER.toString)))
   }
 
   @Test
@@ -157,7 +176,14 @@ class GenericLdpServiceTest {
     // triples of other resources are not included
     assertFalse(body.contains("<urn:s2>"), body)
     assertTrue(header(resp, "Link").exists(_.contains(LDP.TYPE_RDFSOURCE.toString)))
+    assertTrue(header(resp, "Link").exists(_.contains(describesLink(s1))), header(resp, "Link").toString)
     assertTrue(header(resp, "ETag").nonEmpty)
+    // the LDP resource is a document whose primary topic is the original resource
+    val self = ldpUrl("model" -> modelUri.toString, "resource" -> s1.toString)
+    assertTrue(body.contains(s"<$self>"), body)
+    assertTrue(body.contains("ldp:RDFSource"), body)
+    assertTrue(body.contains(primaryTopic), body)
+    assertNoSameAs(body)
   }
 
   @Test
