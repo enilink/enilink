@@ -134,8 +134,9 @@ public class SecureDataManager extends DelegatingDataManager {
 
 		final Map<IReference, WriteMode> resourceModes = new HashMap<>();
 
-		// immediately capture the current user
+		// immediately capture the current user and its groups
 		final URI userId = SecurityUtil.getUser();
+		final List<URI> agents = SecurityUtil.getAgents();
 
 		// TODO also respect readContexts for add operations
 		SecureOps(IReference[] contexts) {
@@ -151,16 +152,20 @@ public class SecureDataManager extends DelegatingDataManager {
 		 * @return A set of ACL modes
 		 */
 		Set<IReference> aclModes(IReference resource) {
-			IDataManagerQuery<?> aclQuery = createQuery(
-					SecurityUtil.QUERY_ACLMODE, "base:", false, contexts);
-			aclQuery.setParameter("target", resource).setParameter("agent",
-					userId);
-			return aclQuery.evaluate().mapWith(new IMap<Object, IReference>() {
-				@Override
-				public IReference map(Object value) {
-					return (IReference) ((IBindings<?>) value).get("mode");
-				}
-			}).toSet();
+			Set<IReference> modes = new HashSet<>();
+			for (URI agent : agents) {
+				IDataManagerQuery<?> aclQuery = createQuery(
+						SecurityUtil.QUERY_ACLMODE, "base:", false, contexts);
+				aclQuery.setParameter("target", resource).setParameter("agent",
+						agent);
+				modes.addAll(aclQuery.evaluate().mapWith(new IMap<Object, IReference>() {
+					@Override
+					public IReference map(Object value) {
+						return (IReference) ((IBindings<?>) value).get("mode");
+					}
+				}).toSet());
+			}
+			return modes;
 		}
 
 		/**
@@ -561,7 +566,9 @@ public class SecureDataManager extends DelegatingDataManager {
 
 	protected SecureTransaction secureTransaction;
 
-	final Map<IReference, SecureOpsInfo> userToOperations = new HashMap<>();
+	// keyed by the agents of a user, since the user's groups may differ
+	// between requests
+	final Map<List<URI>, SecureOpsInfo> userToOperations = new HashMap<>();
 
 	public SecureDataManager(ISecureModelSet modelSet, IDataManager delegate) {
 		this.modelSet = modelSet;
@@ -600,14 +607,14 @@ public class SecureDataManager extends DelegatingDataManager {
 
 	protected SecureOps assertModes(IReference[] readContexts,
 			IReference[] contexts, Set<IReference> modes) {
-		URI userId = SecurityUtil.getUser();
+		List<URI> agents = SecurityUtil.getAgents();
 		boolean restrictedMode = false;
 		if (contexts.length == 0) {
 			throw new KommaException(
 					"Writing to the default context has been denied.");
 		}
 		for (IReference ctx : contexts) {
-			IReference actualMode = modelSet.writeModeFor(ctx, userId);
+			IReference actualMode = SecurityUtil.writeModeFor(modelSet, ctx, agents);
 			if (actualMode != null && modes.contains(actualMode)) {
 				restrictedMode |= ENILINKACL.MODE_WRITERESTRICTED
 						.equals(actualMode);
@@ -619,7 +626,7 @@ public class SecureDataManager extends DelegatingDataManager {
 		if (restrictedMode) {
 			SecureOps secureOps;
 			if (super.getTransaction().isActive()) {
-				secureOps = secureOps(SecurityUtil.getUser(), contexts);
+				secureOps = secureOps(agents, contexts);
 			} else {
 				secureOps = new SecureOps(contexts);
 			}
@@ -629,11 +636,11 @@ public class SecureDataManager extends DelegatingDataManager {
 	}
 
 	protected IReference[] assertReadable(IReference... contexts) {
-		URI userId = SecurityUtil.getUser();
+		List<URI> agents = SecurityUtil.getAgents();
 		List<IReference> accessibleCtxs = new ArrayList<IReference>(
 				contexts.length);
 		for (IReference ctx : contexts) {
-			if (modelSet.isReadableBy(ctx, userId)) {
+			if (SecurityUtil.isReadableBy(modelSet, ctx, agents)) {
 				accessibleCtxs.add(ctx);
 			}
 		}
@@ -724,12 +731,9 @@ public class SecureDataManager extends DelegatingDataManager {
 		return this;
 	}
 
-	SecureOps secureOps(IReference user, IReference[] contexts) {
-		SecureOpsInfo opsInfo = userToOperations.get(user);
-		if (opsInfo == null) {
-			opsInfo = new SecureOpsInfo();
-			userToOperations.put(user, opsInfo);
-		}
+	SecureOps secureOps(List<URI> agents, IReference[] contexts) {
+		SecureOpsInfo opsInfo = userToOperations.computeIfAbsent(agents,
+				a -> new SecureOpsInfo());
 		Set<IReference> key = new HashSet<>(Arrays.asList(contexts));
 		SecureOps ops = opsInfo.contextsToOps.get(key);
 		if (ops == null) {

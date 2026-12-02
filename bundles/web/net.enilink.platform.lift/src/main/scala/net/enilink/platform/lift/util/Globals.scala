@@ -138,7 +138,8 @@ object Globals extends Factory {
 // extractor to test if access to context model is allowed
 object NotAllowedModel {
   def unapply(m: IModel): Option[IModel] = m.getModelSet match {
-    case sms: ISecureModelSet if !sms.isReadableBy(m.getURI, Globals.contextUser.vend) => Full(m)
+    case sms: ISecureModelSet if !SecurityUtil.isReadableBy(sms, m.getURI,
+      SecurityUtil.getAgents(Globals.contextUser.vend.getURI)) => Full(m)
     case _ => Empty // this is not a secure model set
   }
 

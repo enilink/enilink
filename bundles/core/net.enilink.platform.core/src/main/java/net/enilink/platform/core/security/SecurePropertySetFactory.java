@@ -9,7 +9,10 @@ import net.enilink.komma.core.IReference;
 import net.enilink.komma.core.URI;
 import net.enilink.komma.core.URIs;
 import net.enilink.komma.model.MODELS;
+import net.enilink.vocab.acl.ENILINKACL;
 import net.enilink.vocab.acl.WEBACL;
+import net.enilink.vocab.foaf.FOAF;
+import net.enilink.vocab.rdfs.RDFS;
 
 import java.util.List;
 
@@ -35,23 +38,13 @@ public class SecurePropertySetFactory extends KommaPropertySetFactory {
 				@Override
 				protected IQuery<?> createElementsQuery(String query,
 				                                        String filterPattern, int limit) {
-					URI userId = SecurityUtil.getUser();
-					if (userId != null) {
-						query = "prefix acl: <"
-								+ WEBACL.NAMESPACE
-								+ "> "
-								+ "SELECT DISTINCT ?o WHERE { ?s ?p ?o . "
-								+ "{ ?o acl:owner ?agent } union {" //
-								+ "{ ?acl acl:accessTo ?o } union { ?acl acl:accessToClass ?class . ?o a ?class } . ?acl acl:mode ?mode . "
-								+ "{ ?acl acl:agent ?agent } union { ?agent a ?agentClass . ?acl acl:agentClass ?agentClass }"
-								+ "}}";
-						return super
-								.createElementsQuery(query, filterPattern,
-										limit).setParameter("agent", userId)
-								.setParameter("mode", WEBACL.MODE_READ);
+					List<URI> agents = SecurityUtil.getAgents();
+					IQuery<?> elementsQuery = super.createElementsQuery(
+							readableModelsQuery(agents.size()), filterPattern, limit);
+					for (int i = 0; i < agents.size(); i++) {
+						elementsQuery.setParameter("agent" + i, agents.get(i));
 					}
-					return super.createElementsQuery(query, filterPattern,
-							limit);
+					return elementsQuery;
 				}
 
 				@Override
@@ -63,5 +56,32 @@ public class SecurePropertySetFactory extends KommaPropertySetFactory {
 			return propertySet;
 		}
 		return super.createPropertySet(bean, uri, elementType, attributes);
+	}
+
+	/**
+	 * Selects the models that one of the agents <code>?agent0</code> ...
+	 * <code>?agentN</code> may read. Must grant the same modes as
+	 * {@link SecureModelSetSupport#isReadableBy(IReference, IReference)} and
+	 * resolve groups and classes like {@link SecurityUtil#QUERY_ACLMODE}.
+	 */
+	static String readableModelsQuery(int agentCount) {
+		StringBuilder sb = new StringBuilder("prefix acl: <" + WEBACL.NAMESPACE + "> prefix foaf: <"
+				+ FOAF.NAMESPACE + "> prefix rdfs: <" + RDFS.NAMESPACE + "> "
+				+ "select distinct ?o where { ?s ?p ?o . ");
+		for (int i = 0; i < agentCount; i++) {
+			if (i > 0) {
+				sb.append(" union ");
+			}
+			String agent = "?agent" + i, acl = "?acl" + i, mode = "?mode" + i;
+			sb.append("{ { ?o acl:owner ").append(agent).append(" } union { ")
+					.append("{ ").append(acl).append(" acl:accessTo ?o } union { ?o a [ rdfs:subClassOf* ?class").append(i)
+					.append(" ] . ").append(acl).append(" acl:accessToClass ?class").append(i).append(" } . ")
+					.append("{ ").append(acl).append(" acl:agent [ foaf:member* ").append(agent).append(" ] } union { ")
+					.append(agent).append(" a [ rdfs:subClassOf* ?agentClass").append(i).append(" ] . ")
+					.append(acl).append(" acl:agentClass ?agentClass").append(i).append(" } . ")
+					.append(acl).append(" acl:mode ").append(mode).append(" . filter (").append(mode)
+					.append(" in (acl:Read, acl:Control, <").append(ENILINKACL.MODE_WRITERESTRICTED).append(">)) } }");
+		}
+		return sb.append(" }").toString();
 	}
 }

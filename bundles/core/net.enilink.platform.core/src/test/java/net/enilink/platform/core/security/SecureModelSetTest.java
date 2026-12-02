@@ -490,6 +490,79 @@ public class SecureModelSetTest {
 				});
 	}
 
+	final static URI dave = SecurityUtil.usernameToUri("dave");
+	final static URI partnerA = URIs.createURI("enilink:group:partner-a");
+
+	boolean canRead(Subject subject, IModel model, URI resource) {
+		return Subject.callAs(subject, () -> {
+			try {
+				return model.getManager().hasMatch(resource, RDFS.PROPERTY_LABEL, null);
+			} catch (KommaException e) {
+				return false;
+			}
+		});
+	}
+
+	boolean canWrite(Subject subject, IModel model, URI resource) {
+		return Subject.callAs(subject, () -> {
+			try {
+				model.getManager().add(new Statement(resource, RDFS.PROPERTY_LABEL, "written"));
+				return true;
+			} catch (KommaException e) {
+				return false;
+			}
+		});
+	}
+
+	@Test
+	public void testGroupPrincipalGrantsModelAccess() {
+		IModel model3 = modelSet.createModel(URIs.createURI("http://enilink.net/test/model3"));
+		IModel model4 = modelSet.createModel(URIs.createURI("http://enilink.net/test/model4"));
+		URI resource = URIs.createURI("resource:partner-a-data");
+		createAcl(modelSet.getMetaDataManager(), partnerA, model3.getURI(), WEBACL.MODE_READ);
+		createAcl(modelSet.getMetaDataManager(), partnerA, model4.getURI(), WEBACL.MODE_WRITE);
+		Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () -> {
+			model3.getManager().add(new Statement(resource, RDFS.PROPERTY_LABEL, "Partner A"));
+			return null;
+		});
+
+		Subject daveInPartnerA = SecurityUtil.subjectForUser(dave, List.of(partnerA));
+		Subject daveAlone = SecurityUtil.subjectForUser(dave);
+
+		Assert.assertTrue(canRead(daveInPartnerA, model3, resource));
+		Assert.assertFalse(canRead(daveAlone, model3, resource));
+
+		Assert.assertTrue(canWrite(daveInPartnerA, model4, resource));
+		Assert.assertFalse(canWrite(daveAlone, model4, resource));
+		Assert.assertFalse("Read access of the group must not grant write access.",
+				canWrite(daveInPartnerA, model3, resource));
+	}
+
+	@Test
+	public void testGroupPrincipalGrantsResourceAccessInWriteRestrictedModel() {
+		URI partnerAsClass = URIs.createURI("resource:partner-a-class");
+		Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () -> {
+			IEntityManager em = model1.getManager();
+			em.createNamed(partnerAsClass, Class.class);
+			createAcl(em, partnerA, partnerAsClass, WEBACL.MODE_WRITE);
+			return null;
+		});
+
+		// carl has only WriteRestricted on model1
+		Assert.assertTrue(canWrite(SecurityUtil.subjectForUser(carl, List.of(partnerA)), model1, partnerAsClass));
+		Assert.assertFalse(canWrite(SecurityUtil.subjectForUser(carl), model1, partnerAsClass));
+	}
+
+	@Test
+	public void testStrongestModeOfAllAgentsWins() {
+		// carl has WriteRestricted on model1, the group gets Write
+		createAcl(modelSet.getMetaDataManager(), partnerA, model1.getURI(), WEBACL.MODE_WRITE);
+		Assert.assertEquals(WEBACL.MODE_WRITE, SecurityUtil.writeModeFor((ISecureModelSet) modelSet,
+				model1.getURI(), List.of(carl, partnerA)));
+		Assert.assertEquals(ENILINKACL.MODE_WRITERESTRICTED, SecurityUtil.writeModeFor((ISecureModelSet) modelSet,
+				model1.getURI(), List.of(carl)));
+	}
+
 	Authorization createAclForClass(IEntityManager em, IReference agent,
 	                                IReference targetClass, IReference mode) {
 		Authorization auth = em.create(Authorization.class);

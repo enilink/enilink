@@ -124,11 +124,9 @@ public abstract class SessionModelSetSupport implements IModelSet.Internal,
 		AdapterFactoryEditingDomain editingDomain = new AdapterFactoryEditingDomain(
 				createAdapterFactory(), commandStack, getBehaviourDelegate()) {
 			public boolean isReadOnly(IModel model) {
-				URI user = SecurityUtil.getUser();
-				if (user != null
-						&& model.getModelSet() instanceof ISecureModelSet
-						&& ((ISecureModelSet) model.getModelSet())
-								.writeModeFor((IReference) model, user) == null) {
+				if (model.getModelSet() instanceof ISecureModelSet
+						&& SecurityUtil.writeModeFor((ISecureModelSet) model.getModelSet(),
+								(IReference) model, SecurityUtil.getAgents()) == null) {
 					return true;
 				}
 				return super.isReadOnly(model);
