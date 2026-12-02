@@ -553,6 +553,32 @@ public class SecureModelSetTest {
 		Assert.assertFalse(canWrite(SecurityUtil.subjectForUser(carl), model1, partnerAsClass));
 	}
 
+	boolean canUpdate(Subject subject, IModel model) {
+		return Subject.callAs(subject, () -> {
+			try {
+				model.getManager().createUpdate(
+						"INSERT DATA { <urn:test:updated> <http://www.w3.org/2000/01/rdf-schema#label> \"updated\" }",
+						model.getURI().toString(), false).execute();
+				return true;
+			} catch (AccessDeniedException e) {
+				return false;
+			}
+		});
+	}
+
+	@Test
+	public void testSparqlUpdateRequiresFullWriteAccess() {
+		// bob: Read and Write on model1
+		Assert.assertTrue(canUpdate(SecurityUtil.subjectForUser(bob), model1));
+		// alice: only Read on model1
+		Assert.assertFalse(canUpdate(SecurityUtil.subjectForUser(alice), model1));
+		// carl: WriteRestricted on model1 is checked per statement, not for SPARQL updates
+		Assert.assertFalse(canUpdate(SecurityUtil.subjectForUser(carl), model1));
+		// write access via a group
+		createAcl(modelSet.getMetaDataManager(), partnerA, model1.getURI(), WEBACL.MODE_WRITE);
+		Assert.assertTrue(canUpdate(SecurityUtil.subjectForUser(dave, List.of(partnerA)), model1));
+	}
+
 	@Test
 	public void testStrongestModeOfAllAgentsWins() {
 		// carl has WriteRestricted on model1, the group gets Write

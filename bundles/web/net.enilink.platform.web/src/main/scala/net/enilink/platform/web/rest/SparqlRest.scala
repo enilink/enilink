@@ -3,6 +3,7 @@ package net.enilink.platform.web.rest
 import net.enilink.komma.core.*
 import net.enilink.komma.model.{IModelSet, ModelUtil}
 import net.enilink.komma.rdf4j.RDF4JValueConverter
+import net.enilink.platform.core.security.AccessDeniedException
 import net.enilink.platform.lift.rest.CorsHelper
 import net.enilink.platform.lift.util.{Globals, NotAllowedModel}
 import net.liftweb.common.{Box, Full, Loggable}
@@ -240,6 +241,8 @@ class SparqlRest extends RestHelper with CorsHelper with Loggable {
     }
 
     cause match {
+      case ade: AccessDeniedException =>
+        plainTextResponse(403, "FORBIDDEN: " + ade.getMessage)
       case mqe: MalformedQueryException =>
         plainTextResponse(400, "MALFORMED_QUERY: " + mqe.getMessage)
       case qie: QueryInterruptedException =>

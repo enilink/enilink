@@ -27,6 +27,7 @@ import net.enilink.komma.core.KommaException;
 import net.enilink.komma.core.URI;
 import net.enilink.komma.dm.IDataManager;
 import net.enilink.komma.dm.IDataManagerQuery;
+import net.enilink.komma.dm.IDataManagerUpdate;
 import net.enilink.komma.em.DelegatingDataManager;
 import net.enilink.vocab.acl.ENILINKACL;
 import net.enilink.vocab.acl.WEBACL;
@@ -662,6 +663,39 @@ public class SecureDataManager extends DelegatingDataManager {
 			boolean includeInferred, IReference... contexts) {
 		return super.createQuery(query, baseURI, includeInferred,
 				assertReadable(contexts));
+	}
+
+	@Override
+	public IDataManagerUpdate createUpdate(String update, String baseURI,
+			boolean includeInferred, IReference... contexts) {
+		return createUpdate(update, baseURI, includeInferred, contexts, contexts);
+	}
+
+	/**
+	 * A SPARQL update may change any statement of the modified contexts, so it
+	 * requires full write access: WriteRestricted and Append, which are
+	 * checked per statement in {@link #add} and {@link #remove}, are not
+	 * sufficient.
+	 */
+	@Override
+	public IDataManagerUpdate createUpdate(String update, String baseURI,
+			boolean includeInferred, IReference[] readContexts,
+			IReference... modifyContexts) {
+		if (modifyContexts.length == 0) {
+			throw new AccessDeniedException(
+					"Updating the default context has been denied.");
+		}
+		List<URI> agents = SecurityUtil.getAgents();
+		for (IReference ctx : modifyContexts) {
+			IReference mode = SecurityUtil.writeModeFor(modelSet, ctx, agents);
+			if (!WEBACL.MODE_WRITE.equals(mode)
+					&& !WEBACL.MODE_CONTROL.equals(mode)) {
+				throw new AccessDeniedException("Updating the context " + ctx
+						+ " has been denied.");
+			}
+		}
+		return super.createUpdate(update, baseURI, includeInferred,
+				assertReadable(readContexts), modifyContexts);
 	}
 
 	@Override
