@@ -1,6 +1,7 @@
 package net.enilink.platform.ldp
 
 import java.io.{ByteArrayOutputStream, OutputStream}
+import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.{Comparator, Properties}
 
@@ -19,7 +20,7 @@ import net.liftweb.common.Box.option2Box
 import net.liftweb.common.{Box, _}
 import net.liftweb.http.provider.HTTPCookie
 import net.liftweb.http.rest.RestHelper
-import net.liftweb.http.{ContentType, LiftResponse, NotFoundResponse, OutputStreamResponse, PlainTextResponse, Req}
+import net.liftweb.http.{ContentType, InMemoryResponse, LiftResponse, NotFoundResponse, OutputStreamResponse, PlainTextResponse, Req}
 import org.eclipse.rdf4j.model.Model
 import org.eclipse.rdf4j.rio.Rio
 
@@ -646,8 +647,11 @@ class LDPHelper extends RestHelper {
     }
 
     def addRelType(relType: IReference): relTypes.type = {
-      if (relType != LDP.TYPE_NONRDFSOURCE) relTypes += LDP.TYPE_RDFSOURCE
-      relTypes += relType
+      def add(t: IReference): Unit = if (!relTypes.contains(t)) relTypes += t
+
+      if (relType != LDP.TYPE_NONRDFSOURCE) add(LDP.TYPE_RDFSOURCE)
+      add(relType)
+      relTypes
     }
 
     def applyPreference(pref: String): Unit = {
@@ -774,31 +778,41 @@ class LDPHelper extends RestHelper {
               case o@_ => o
             }
         }
-        val (status: Int, size: Int, text: String, headers: List[(String, String)]) = output match {
+        def bytes(stream: OutputStream): Array[Byte] = stream match {
+          case b: ByteArrayOutputStream => b.toByteArray
+          case _ => Array.emptyByteArray
+        }
+
+        val textPlain = ("Content-Type", "text/plain; charset=utf-8")
+        // the body is sent as raw bytes to keep binary content of non-RDF sources intact
+        // and to send exactly one Content-Type header (PlainTextResponse would add text/plain)
+        val (status: Int, body: Array[Byte], headers: List[(String, String)]) = output match {
           case Full((length, stream, contentType, types)) => {
             if (r.requestType.post_? || (r.requestType.put_? && createNewFromPut)) {
-              (201, length, stream.toString, ("Accept-Post", "*/*") :: ("Accept-Patch" -> "text/ldpatch") :: types)
+              (201, bytes(stream), ("Accept-Post", "*/*") :: ("Accept-Patch" -> "text/ldpatch") :: types)
             } else {
-              (200, length, stream.toString, ("Content-Type", contentType) :: ("Accept-Post", "*/*") :: ("Accept-Patch" -> "text/ldpatch") :: ("ETag", generateETag(length)) :: types)
+              val contentTypeHeader = if (contentType.nonEmpty) List(("Content-Type", contentType)) else Nil
+              (200, bytes(stream), contentTypeHeader ++ (("Accept-Post", "*/*") :: ("Accept-Patch" -> "text/ldpatch") :: ("ETag", generateETag(length)) :: types))
             }
           }
           case Failure(msg, _, _) =>
             c match {
-              case FailedResponse(code, msg, links) => (code, msg.length, msg, links)
-              case _ => (500, msg.length, msg, Nil)
+              case FailedResponse(code, msg, links) => (code, msg.getBytes(StandardCharsets.UTF_8), textPlain :: links)
+              case _ => (500, msg.getBytes(StandardCharsets.UTF_8), List(textPlain))
             }
 
-          case Empty => (404, 0, "", Nil)
+          case Empty => (404, Array.emptyByteArray, Nil)
         }
 
+        val allHeaders = ("Allow", "OPTIONS, HEAD, GET, POST, PUT, DELETE, PATCH") :: headers
         if (r.requestType.head_?) {
-          new HeadResponse(size, ("Allow", "OPTIONS, HEAD, GET, POST, PUT, DELETE, PATCH") :: headers, Nil, status)
+          new HeadResponse(body.length, allHeaders, Nil, status)
         } else {
-          PlainTextResponse(text, ("Allow", "OPTIONS, HEAD, GET, POST, PUT, DELETE, PATCH") :: headers, status)
+          InMemoryResponse(body, ("Content-Length", body.length.toString) :: allHeaders, Nil, status)
         }
       }
       // ATTN: these next two cases don't actually end up here, lift handles them on its own
-      case f@Failure(msg, _, _) => PlainTextResponse("Unable to complete request: " + msg, ("Content-Type", "text/plain") :: Nil, 500)
+      case f@Failure(msg, _, _) => PlainTextResponse("Unable to complete request: " + msg, Nil, 500)
       case Empty => NotFoundResponse("")
     }
   }

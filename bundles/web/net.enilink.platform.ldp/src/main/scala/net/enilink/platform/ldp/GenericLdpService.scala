@@ -6,7 +6,7 @@ import net.enilink.platform.core.security.ISecureModelSet
 import net.enilink.platform.lift.util.Globals
 import net.enilink.vocab.rdf.RDF
 import net.liftweb.common.{Box, Empty, Failure, Full}
-import net.liftweb.http.{LiftResponse, PlainTextResponse, Req}
+import net.liftweb.http.{InMemoryResponse, LiftResponse, Req}
 import net.liftweb.util.Helpers.{tryo, urlEncode}
 
 import scala.collection.mutable
@@ -70,7 +70,7 @@ object GenericLdpService extends LDPHelper {
     })
 
     super.generateResponse(s, t, r) match {
-      case p: PlainTextResponse => p.copy(headers = readOnly(p.headers))
+      case m: InMemoryResponse => m.copy(headers = readOnly(m.headers))
       case h: HeadResponse => new HeadResponse(h.size, readOnly(h.headers), h.cookies, h.code)
       case other => other
     }
