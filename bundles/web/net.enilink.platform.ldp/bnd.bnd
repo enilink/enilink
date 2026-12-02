@@ -3,3 +3,4 @@ Bundle-SymbolicName: ${project.artifactId};singleton:=true
 Import-Package: org.parboiled.transform,org.parboiled.matchers,org.parboiled.common,*
 Service-Component: OSGI-INF/*.xml
 -exportcontents: net.enilink.platform.ldp.*
+Lift-Module: net.enilink.platform.ldp.LiftModule
