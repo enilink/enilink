@@ -188,9 +188,22 @@ public class AccountHelper {
 	 * @return List of extracted external IDs.
 	 */
 	public static List<URI> getExternalIds(Subject subject) {
+		return getExternalIds(subject, null);
+	}
+
+	/**
+	 * Like {@link #getExternalIds(Subject)}, but only for principals of the
+	 * class <code>userPrincipalClass</code> (all if <code>null</code>).
+	 * <p>
+	 * Principals for groups or roles must not become external IDs: users who
+	 * share them would be mapped to the same account by
+	 * {@link #findUser(IEntityManager, List)}.
+	 */
+	public static List<URI> getExternalIds(Subject subject,
+			String userPrincipalClass) {
 		List<URI> externalIds = new ArrayList<URI>();
 		for (Principal principal : subject.getPrincipals()) {
-			if (!(principal instanceof EnilinkPrincipal)) {
+			if (isUserPrincipal(principal, userPrincipalClass)) {
 				URI externalId = URIs.createURI("enilink:jaas:principal:"
 						+ principal.getClass().getName() + ":"
 						+ URIs.encodeOpaquePart(principal.toString(), false));
@@ -198,6 +211,20 @@ public class AccountHelper {
 			}
 		}
 		return externalIds;
+	}
+
+	/**
+	 * Whether <code>principal</code> may identify an external account.
+	 * <code>userPrincipalClass</code> is matched by name since the class may
+	 * be invisible to this bundle.
+	 */
+	public static boolean isUserPrincipal(Principal principal,
+			String userPrincipalClass) {
+		if (principal instanceof EnilinkPrincipal) {
+			return false;
+		}
+		return userPrincipalClass == null || userPrincipalClass.isEmpty()
+				|| userPrincipalClass.equals(principal.getClass().getName());
 	}
 
 	/**
