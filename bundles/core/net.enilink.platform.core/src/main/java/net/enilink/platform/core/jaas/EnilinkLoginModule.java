@@ -35,6 +35,10 @@ import java.util.regex.Pattern;
  * used together with "anonymous" login modules like OpenID/OAuth
  * <li>principalFilter: regular expression to select which Principal will
  * determine the user name for auto-registered users
+ * <li>userPrincipalClass: class name of the principals that identify the user,
+ * e.g. "com.sun.security.auth.UserPrincipal"; required if other modules in the
+ * stack add principals for groups or roles, since these must not be linked to
+ * accounts; default: all principals
  * </ul>
  * <p>
  * Example for standalone-mode <blockquote><code><pre>
@@ -63,6 +67,7 @@ public class EnilinkLoginModule implements LoginModule {
 	private boolean standalone;
 	private boolean autoRegister;
 	private String principalFilterRegex;
+	private String userPrincipalClass;
 
 	private EnilinkPrincipal enilinkPrincipal;
 
@@ -78,6 +83,9 @@ public class EnilinkLoginModule implements LoginModule {
 		this.callbackHandler = callbackHandler;
 		this.standalone = "standalone".equalsIgnoreCase(String.valueOf(options.get("mode")));
 		this.autoRegister = Boolean.parseBoolean(String.valueOf(options.get("autoRegister")));
+		if (options.containsKey("userPrincipalClass")) {
+			this.userPrincipalClass = String.valueOf(options.get("userPrincipalClass"));
+		}
 		if (autoRegister && !standalone) {
 			// when auto-register is set, but standalone-mode is not, a username
 			// needs to be extracted out of results from the other login
@@ -176,7 +184,7 @@ public class EnilinkLoginModule implements LoginModule {
 	protected boolean internalCommit() throws LoginException {
 		try {
 			if (enilinkPrincipal == null) {
-				List<URI> externalIds = AccountHelper.getExternalIds(subject);
+				List<URI> externalIds = AccountHelper.getExternalIds(subject, userPrincipalClass);
 				if (!externalIds.isEmpty()) {
 					URI userId = null;
 					Iterator<EnilinkPrincipal> principals = subject.getPrincipals(EnilinkPrincipal.class).iterator();
@@ -193,6 +201,10 @@ public class EnilinkLoginModule implements LoginModule {
 						String username = null;
 						// get a suitable username from the subject's principals
 						for (Principal basePrincipal : subject.getPrincipals()) {
+							if (!AccountHelper.isUserPrincipal(basePrincipal, userPrincipalClass)) {
+								// e.g. a group or role, or the EnilinkPrincipal itself
+								continue;
+							}
 							// match name against filter, if set
 							// or use as-is
 							if (principalFilterRegex == null || principalFilterRegex.isEmpty()
