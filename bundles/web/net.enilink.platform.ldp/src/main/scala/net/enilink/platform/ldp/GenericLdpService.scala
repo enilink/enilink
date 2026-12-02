@@ -39,11 +39,6 @@ object GenericLdpService extends LDPHelper {
 
   private val READ_ONLY_ALLOW = "OPTIONS, HEAD, GET"
 
-  val FOAF_PRIMARY_TOPIC: URI = URIs.createURI("http://xmlns.com/foaf/0.1/primaryTopic")
-
-  /** Content of an LDP resource that describes the given topic (a model or a resource). */
-  class TopicContent(statements: List[IStatement], baseURI: String, val topic: URI)
-    extends ContainerContent(statements, baseURI)
 
   private def isLdpPath(path: List[String]): Boolean = path match {
     case PREFIX :: Nil | PREFIX :: "index" :: Nil => true
@@ -58,16 +53,11 @@ object GenericLdpService extends LDPHelper {
       Full(FailedResponse(405, s"${req.requestType.method} is not supported, this endpoint is read-only", Nil))
   }
 
-  /** Restrict the advertised methods to the read-only subset and link to the described topic. */
+  /** Restrict the advertised methods to the read-only subset. */
   override protected def generateResponse[T](s: TurtleJsonLdSelect, t: T, r: Req): LiftResponse = {
-    def describes(headers: List[(String, String)]) = t match {
-      case c: TopicContent => addLink(headers, s"""<${c.topic}>; rel="describes"""")
-      case _ => headers
-    }
-
-    def readOnly(headers: List[(String, String)]) = ("Allow", READ_ONLY_ALLOW) :: describes(headers.filterNot {
+    def readOnly(headers: List[(String, String)]) = ("Allow", READ_ONLY_ALLOW) :: headers.filterNot {
       case (name, _) => Set("allow", "accept-post", "accept-patch").contains(name.toLowerCase)
-    })
+    }
 
     super.generateResponse(s, t, r) match {
       case m: InMemoryResponse => m.copy(headers = readOnly(m.headers))
@@ -109,9 +99,9 @@ object GenericLdpService extends LDPHelper {
 
   protected def modelContainer(req: Req, model: IModel): Box[Convertible] = {
     val self = ldpUrl(req, Some(model.getURI))
-    val content = new TopicContent(Nil, ldpUrl(req).toString, model.getURI)
+    val content = new ContainerContent(Nil, ldpUrl(req).toString)
     content += new Statement(self, RDF.PROPERTY_TYPE, LDP.TYPE_BASICCONTAINER)
-    content += new Statement(self, FOAF_PRIMARY_TOPIC, model.getURI)
+    content.describe(self, model.getURI)
     if (includeContainment(req)) {
       subjects(model).foreach { s =>
         val member = ldpUrl(req, Some(model.getURI), Some(s.getURI))
@@ -128,9 +118,9 @@ object GenericLdpService extends LDPHelper {
     if (statements.isEmpty) Full(FailedResponse(404, s"Resource $resourceUri not found in model ${model.getURI}.", Nil))
     else {
       val self = ldpUrl(req, Some(model.getURI), Some(resourceUri))
-      val content = new TopicContent(statements, model.getURI.toString, resourceUri)
+      val content = new ContainerContent(statements, model.getURI.toString)
       content += new Statement(self, RDF.PROPERTY_TYPE, LDP.TYPE_RDFSOURCE)
-      content += new Statement(self, FOAF_PRIMARY_TOPIC, resourceUri)
+      content.describe(self, resourceUri)
       content.addRelType(LDP.TYPE_RDFSOURCE)
       Full(content)
     }
@@ -203,13 +193,6 @@ object GenericLdpService extends LDPHelper {
     val prefs: Int = ReqBodyHelper.preference(req.header(PREFER).openOr(null)).asScala.head._1
     (prefs & PreferenceHelper.INCLUDE_CONTAINMENT) != 0
   }
-
-  /** Append a link to an existing Link header or add a new one. */
-  protected def addLink(headers: List[(String, String)], link: String): List[(String, String)] =
-    if (headers.exists(_._1.equalsIgnoreCase("Link"))) headers.map {
-      case (name, value) if name.equalsIgnoreCase("Link") => (name, s"$value, $link")
-      case other => other
-    } else headers :+ ("Link" -> link)
 
   protected def ldpUrl(req: Req, model: Option[URI] = None, resource: Option[URI] = None): URI = {
     val base = s"${req.hostAndPath}/$PREFIX/"

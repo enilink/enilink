@@ -12,7 +12,6 @@ import net.enilink.platform.ldp.config._
 import net.enilink.platform.ldp.impl.OperationResponse
 import net.enilink.platform.lift.util.Globals
 import net.enilink.platform.web.rest.ModelsRest
-import net.enilink.vocab.owl.OWL
 import net.enilink.vocab.rdf.RDF
 import net.enilink.vocab.rdfs.RDFS
 import net.enilink.vocab.xmlschema.XMLSCHEMA
@@ -44,6 +43,7 @@ class LDPHelper extends RestHelper {
   val constraintHeader: List[(String, String)] = ("Link", constrainedLink) :: Nil
   val MIME_TURTLE: (String, String) = ("text", "turtle")
   val MIME_JSONLD: (String, String) = ("application", "ld+json")
+  val FOAF_PRIMARY_TOPIC: URI = URIs.createURI("http://xmlns.com/foaf/0.1/primaryTopic")
   //modification time threshold in ms. the resource considered remain the same if two modifications take place within this time window
   // FIXME add this parameter to configurations
   val TIME_SLOT = 60000
@@ -171,7 +171,7 @@ class LDPHelper extends RestHelper {
           if (m.getManager.hasMatch(uri, RDF.PROPERTY_TYPE, LDP.TYPE_BASICCONTAINER)) {
             val content = getContainerContent(uri, classOf[LdpBasicContainer], m, preferences)
             if (uri != requestUri && !content.isEmpty) {
-              content += new Statement(uri, OWL.PROPERTY_SAMEAS, requestUri)
+              content.describe(requestUri, uri)
             }
             Full(content)
           } else {
@@ -193,9 +193,9 @@ class LDPHelper extends RestHelper {
             } else if (m.getManager.hasMatch(resourceUri, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE)) {
               content = getNoneRdfContent(m, resourceUri)
             }
-            // FIXME: add a sameAs relation between request uri and $path, if not equal
+            // the requested LDP resource is a document about the resource found under a different URI
             if (resourceUri != requestUri && content != null && !content.isEmpty) {
-              content += new Statement(resourceUri, OWL.PROPERTY_SAMEAS, requestUri)
+              content.describe(requestUri, resourceUri)
             }
             if (content == null || content.isEmpty) Empty
             else Full(content)
@@ -633,6 +633,8 @@ class LDPHelper extends RestHelper {
     val stmts: ListBuffer[IStatement] = ListBuffer[IStatement]() ++= statements.toList
     val relTypes: ListBuffer[IReference] = ListBuffer[IReference]() += LDP.TYPE_RESOURCE
     var preference: String = ""
+    /** The resource described by this LDP resource if it is served under a different URI. */
+    var topic: Option[URI] = None
 
     override def toTurtle: Box[(Int, OutputStream, String, List[(String, String)])] =
       if (relTypes.contains(LDP.TYPE_NONRDFSOURCE)) generateNoneRdf(MIME_TURTLE)
@@ -660,6 +662,22 @@ class LDPHelper extends RestHelper {
       if (relType != LDP.TYPE_NONRDFSOURCE) add(LDP.TYPE_RDFSOURCE)
       add(relType)
       relTypes
+    }
+
+    /**
+     * Mark this LDP resource (the document) as being about the given topic, e.g. a model or a resource
+     * whose IRI differs from the request URL. Uses foaf:primaryTopic and the "describes" link relation (RFC 6892)
+     * instead of owl:sameAs, which would make the document and the described resource identical.
+     */
+    def describe(document: URI, topic: URI): Unit = {
+      stmts += new Statement(document, FOAF_PRIMARY_TOPIC, topic)
+      this.topic = Some(topic)
+    }
+
+    /** Link header with the LDP types and the described topic, if any. */
+    def linkHeaders: List[(String, String)] = {
+      val types = linkHeader(relTypes.sortBy(_.toString))
+      topic.fold(types)(t => addLink(types, s"""<$t>; rel="describes""""))
     }
 
     def applyPreference(pref: String): Unit = {
@@ -705,7 +723,7 @@ class LDPHelper extends RestHelper {
             dataVisitor.visitStatement(convertStatement(stmt))
           }
           dataVisitor.visitEnd
-          val headers = linkHeader(relTypes.sortBy(_.toString))
+          val headers = linkHeaders
           if (preference.nonEmpty) ("Preference-Applied", preference) :: headers
           Full((output.size, output, mimeType, headers))
         } catch {
@@ -719,8 +737,7 @@ class LDPHelper extends RestHelper {
           ByteStreams.copy(input, output)
         }
         }
-        val headers = linkHeader(relTypes.sortBy(_.toString))
-        Full((output.size, output, mimeType, headers))
+        Full((output.size, output, mimeType, linkHeaders))
       }
     }
 
@@ -750,6 +767,13 @@ class LDPHelper extends RestHelper {
     content.addRelType(LDP.TYPE_NONRDFSOURCE)
     content
   }
+
+  /** Append a link to an existing Link header or add a new one. */
+  protected def addLink(headers: List[(String, String)], link: String): List[(String, String)] =
+    if (headers.exists(_._1.equalsIgnoreCase("Link"))) headers.map {
+      case (name, value) if name.equalsIgnoreCase("Link") => (name, s"$value, $link")
+      case other => other
+    } else headers :+ ("Link" -> link)
 
   /**
    * Generates the Link header from the list of types.
