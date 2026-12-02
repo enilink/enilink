@@ -1,6 +1,7 @@
 package net.enilink.platform.lift
 
 import net.enilink.komma.core.{BlankNode, IUnitOfWork, URIs}
+import net.enilink.platform.core.security.SecurityUtil
 import net.enilink.platform.lift.html.Html5ParserWithRDFaPrefixes
 import net.enilink.platform.lift.rest.FileService
 import net.enilink.platform.lift.util.{CurrentContext, Globals, NotAllowedModel, RdfContext}
@@ -16,8 +17,9 @@ import net.liftweb.util.Helpers.intToTimeSpanBuilder
 import net.liftweb.util.Vendor.{funcToVendor, valToVendor}
 import net.liftweb.util._
 
-import java.util.{Collections, Locale}
+import java.util.Locale
 import javax.security.auth.Subject
+import scala.jdk.CollectionConverters._
 import scala.language.postfixOps
 import scala.xml.NodeSeq
 
@@ -147,6 +149,11 @@ class LiftModule extends Logger {
     // register REST service for Linked Data Platform support
     // LiftRules.dispatch.append(LDPService)
 
+    // reject invalid bearer tokens; the stateless table is consulted first for every request
+    LiftRules.statelessDispatch.prepend {
+      case BearerAuthentication.Rejected(response) => () => Full(response)
+    }
+
     // dispatch function for checking access to context model
     LiftRules.dispatch.append {
       case NotAllowedModel(m) => () => Full(ForbiddenResponse("You don't have permissions to access " + m.getURI + "."))
@@ -217,17 +224,21 @@ class LiftModule extends Logger {
           unitsOfWork = unitsOfWork ++ List(uow)
           uow.begin()
 
-          // run authentication with active unit of work
-          if (!Globals.contextUser.request.set_?) {
-            S.request.foreach(r => authentication.verified_?(r))
+          // run authentication with active unit of work,
+          // credentials of the request take precedence over the session
+          val requestSubject: Box[Subject] = BearerAuthentication.subject match {
+            case Full(s) =>
+              s.getPrincipals(classOf[EnilinkPrincipal]).asScala.headOption
+                .foreach(p => Globals.contextUser.request.set(p.getId))
+              Full(s)
+            case _ =>
+              if (!Globals.contextUser.request.set_?) {
+                S.request.foreach(r => authentication.verified_?(r))
+              }
+              if (Globals.contextUser.request.set_?) {
+                Full(SecurityUtil.subjectForUser(Globals.contextUser.vend.getURI))
+              } else Empty
           }
-
-          // create a subject that can be used for within system actions
-          val subject: Box[Subject] = if (Globals.contextUser.request.set_?) {
-            val user = Globals.contextUser.vend.getURI
-            Full(new Subject(true, Collections.singleton(new EnilinkPrincipal(user)),
-              Collections.emptySet(), Collections.emptySet()))
-          } else Empty
 
           try {
             val model = S.request.flatMap(req => Globals.contextModelRules.toList.find(_.isDefinedAt(req)) match {
@@ -245,20 +256,20 @@ class LiftModule extends Logger {
               if (rdfContext.isDefined) CurrentContext.forRequest(rdfContext)
             }
 
-            def innerFunc = {
-              try {
-                // the attribute lookup may cause a NPE if called on session shutdown
-                // since Lift initializes even unused sessions before shutting them down
-                (S.containerSession.flatMap(_.attribute("javax.security.auth.subject") match {
-                  case s: Subject => Full(s)
-                  case _ => None
-                }) or subject).map {
-                  s => Subject.callAs(s, () => f)
-                } openOr f
-              } catch {
-                case _: Throwable => f
-              }
+            def sessionSubject: Box[Subject] = try {
+              S.containerSession.flatMap(_.attribute("javax.security.auth.subject") match {
+                case s: Subject => Full(s)
+                case _ => Empty
+              })
+            } catch {
+              // the attribute lookup may fail if called on session shutdown
+              // since Lift initializes even unused sessions before shutting them down
+              case _: NullPointerException | _: IllegalStateException => Empty
             }
+
+            def innerFunc = (requestSubject or sessionSubject).map {
+              s => Subject.callAs(s, () => f)
+            } openOr f
 
             if (model.isDefined) Globals.contextModel.doWith(model) {
               if (rdfContext.isDefined) CurrentContext.withValue(rdfContext)(innerFunc) else innerFunc
