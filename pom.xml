@@ -119,6 +119,11 @@
 				<version>3.34.200</version>
 			</dependency>
 			<dependency>
+				<groupId>com.nimbusds</groupId>
+				<artifactId>nimbus-jose-jwt</artifactId>
+				<version>10.3</version>
+			</dependency>
+			<dependency>
 				<groupId>org.eclipse.platform</groupId>
 				<artifactId>org.eclipse.equinox.common</artifactId>
 				<version>3.20.400</version>
@@ -518,6 +523,7 @@
 		<module>bundles/vendor/net.enilink.bundles.liftweb</module>
 		<module>bundles/core/net.enilink.platform.core</module>
 		<module>bundles/core/net.enilink.platform.security</module>
+		<module>bundles/core/net.enilink.platform.security.oidc</module>
 		<module>bundles/web/net.enilink.platform.lift</module>
 		<module>bundles/web/net.enilink.platform.web</module>
 		<module>bundles/web/net.enilink.platform.ldp</module>

@@ -58,6 +58,11 @@
 			</exclusions>
 		</dependency>
 		<dependency>
+			<groupId>net.enilink.platform</groupId>
+			<artifactId>net.enilink.platform.security.oidc</artifactId>
+			<version>${project.version}</version>
+		</dependency>
+		<dependency>
 			<groupId>net.enilink.bundles</groupId>
 			<artifactId>net.enilink.bundles.liftweb</artifactId>
 			<version>${lift.bundle.version}</version>
