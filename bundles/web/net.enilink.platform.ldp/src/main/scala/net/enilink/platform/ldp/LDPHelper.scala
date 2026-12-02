@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.model.Model
 import org.eclipse.rdf4j.rio.Rio
 
 import scala.collection.mutable.ListBuffer
+import scala.util.Using
 import scala.jdk.CollectionConverters._
 
 /**
@@ -289,12 +290,8 @@ class LDPHelper extends RestHelper {
           val resourceUri =
             if (requestedUri.toString.endsWith("/")) requestedUri.trimSegments(1) else requestedUri
           if (handler.isDeletable) {
-            // remove none RDF resources from store
-            if (manager.hasMatch(resourceUri, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE)) {
-              val noneRdf = m.getManager.findRestricted(resourceUri, classOf[LdpNoneRdfSource])
-              val key = noneRdf.identifier().localPart()
-              Globals.fileStore.make.map { fs => fs.delete(key) }
-            }
+            // the binary content of non-RDF resources is not deleted from the file store:
+            // identical content is stored only once and may be referenced by other resources
             manager.removeRecursive(requestedUri, true)
             if (res.getURI == requestedUri) new ModelsRest().deleteModel(null, requestedUri)
             val parent = parentUri(requestedUri)
@@ -342,12 +339,8 @@ class LDPHelper extends RestHelper {
         val fsKey = fs.store(binaryBody)
         val props = new Properties
         props.setProperty("contentType", mimeType)
-        // FileService sends disposition: attachment when the filename is set
-        // that causes browsers to prompt for a download when accessing the uri
-        // we want images inline for now, so leave the filename out for them
-        if (!mimeType.startsWith("image/")) {
-          props.setProperty("fileName", fileName)
-        }
+        // FileService decides between inline and attachment based on the media type
+        props.setProperty("fileName", fileName)
         fs.setProperties(fsKey, props)
         println("stored resource: " + fileName + " as binary content type= " + mimeType + " with key=" + fsKey)
         val resourceModel = if (conf.isSeparateModel) {
@@ -584,8 +577,7 @@ class LDPHelper extends RestHelper {
             else {
               val fileName = res.fileName()
               Globals.fileStore.make.map { fs => {
-                val id = res.identifier().localPart()
-                fs.delete(id)
+                // the previous content is kept since it may be referenced by other resources
                 val fk = fs.store(bin)
                 res.fileName(fileName)
                 res.identifier(URIs.createURI(s"""blobs:$fk"""))
@@ -669,17 +661,21 @@ class LDPHelper extends RestHelper {
       case None => None
     }
 
+    /** The media type of a non-RDF resource as recorded by the resource itself. */
+    def mediaType: Option[String] = stmts.find(stmt => stmt.getPredicate == DCTERMS.DCTERMS_PROPERTY_FORMAT)
+      .map(_.getObject).collect {
+        case s: String => s
+        case l: ILiteral => l.getLabel
+      }
+
     def generateNoneRdf(rdfFormat: (String, String)): Box[(Int, OutputStream, String, List[(String, String)])] = {
       fileKey match {
         case Some(fKey) =>
-          val content = Globals.fileStore.make.map { fs =>
-            val mime = fs.getProperties(fKey).getProperty("contentType").split("/")
-            if (mime.length == 2)
-              generate((mime(0), mime(1)))
-            else generate(rdfFormat)
-          }
-          content match {
-            case Full(v) => v
+          // prefer the format of the resource, fall back to the metadata of the stored content
+          val contentType = mediaType.orElse(Globals.fileStore.make.toOption
+            .flatMap(fs => Option(fs.getProperties(fKey).getProperty("contentType"))))
+          contentType.map(_.split(";")(0).trim.split("/")) match {
+            case Some(Array(major, minor)) => generate((major, minor))
             case _ => generate(rdfFormat)
           }
         case None => generate(rdfFormat)
@@ -709,11 +705,8 @@ class LDPHelper extends RestHelper {
         }
       }
       else {
-        Globals.fileStore.make.map { fs => {
-          val input = fs.openStream(fileKey.get)
-          import com.google.common.io.ByteStreams
-          ByteStreams.copy(input, output)
-        }
+        Globals.fileStore.make.map { fs =>
+          Using.resource(fs.openStream(fileKey.get))(_.transferTo(output))
         }
         val headers = linkHeader(relTypes.sortBy(_.toString))
         Full((output.size, output, mimeType, headers))
