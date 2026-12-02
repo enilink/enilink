@@ -25,3 +25,18 @@ mvn -P release package
 
 Afterwards a Karaf assembly can be found within
 the `products/enilink-server/target` directory.
+
+== Log in with OAuth tokens
+
+Besides HTTP Basic and the browser login, eniLINK accepts OAuth 2.0 access tokens of an
+OpenID Connect provider such as Microsoft Entra ID or Keycloak, sent as
+`Authorization: Bearer <token>`. Each role in the token becomes a group, and Web ACL
+authorizations for these groups grant access to models.
+
+To enable it, add an entry named `Bearer` with the `OidcLoginModule` to the JAAS
+configuration. The default `jaas.conf` of `net.enilink.platform.core` contains a commented
+example; the options are described in the Javadoc of
+`net.enilink.platform.security.oidc.OidcLoginModule`.
+
+The https://linkedfactory.github.io/linkedfactory-pod/[LinkedFactory Pod documentation]
+describes a complete setup with Entra ID and Keycloak.
