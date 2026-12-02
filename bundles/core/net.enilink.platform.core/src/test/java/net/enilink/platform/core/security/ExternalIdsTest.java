@@ -15,6 +15,7 @@ import net.enilink.komma.model.ModelPlugin;
 import net.enilink.komma.model.ModelSetModule;
 import net.enilink.platform.security.auth.AccountHelper;
 import net.enilink.platform.security.auth.AuthModule;
+import net.enilink.platform.security.auth.EnilinkGroupPrincipal;
 import net.enilink.vocab.rdf.RDF;
 import org.junit.After;
 import org.junit.Assert;
@@ -121,6 +122,13 @@ public class ExternalIdsTest {
 	public void testWithoutUserPrincipalClassAllPrincipalsAreUsed() {
 		Assert.assertEquals(2, AccountHelper.getExternalIds(alice).size());
 		Assert.assertEquals(2, AccountHelper.getExternalIds(alice, null).size());
+	}
+
+	@Test
+	public void testEnilinkGroupPrincipalsAreNeverExternalIds() {
+		Subject subject = subject(new TestUserPrincipal("alice-oid"),
+				new EnilinkGroupPrincipal(URIs.createURI("enilink:group:partner-a")));
+		Assert.assertEquals(1, AccountHelper.getExternalIds(subject).size());
 	}
 
 	/**

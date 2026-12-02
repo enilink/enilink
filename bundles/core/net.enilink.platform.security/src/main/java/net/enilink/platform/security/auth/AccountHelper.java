@@ -220,7 +220,8 @@ public class AccountHelper {
 	 */
 	public static boolean isUserPrincipal(Principal principal,
 			String userPrincipalClass) {
-		if (principal instanceof EnilinkPrincipal) {
+		if (principal instanceof EnilinkPrincipal
+				|| principal instanceof EnilinkGroupPrincipal) {
 			return false;
 		}
 		return userPrincipalClass == null || userPrincipalClass.isEmpty()

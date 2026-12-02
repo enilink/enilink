@@ -1,6 +1,10 @@
 package net.enilink.platform.core.security;
 
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import javax.security.auth.Subject;
@@ -10,7 +14,9 @@ import net.enilink.komma.core.IReference;
 import net.enilink.komma.core.URI;
 import net.enilink.komma.core.URIs;
 import net.enilink.komma.em.concepts.IResource;
+import net.enilink.platform.security.auth.EnilinkGroupPrincipal;
 import net.enilink.platform.security.auth.EnilinkPrincipal;
+import net.enilink.vocab.acl.ENILINKACL;
 import net.enilink.vocab.acl.WEBACL;
 import net.enilink.vocab.foaf.FOAF;
 import net.enilink.vocab.foaf.Group;
@@ -48,6 +54,9 @@ public class SecurityUtil {
 	private static final QualifiedName JOB_USER = new QualifiedName(
 			"net.enilink.platform.core.security", "user");
 
+	private static final QualifiedName JOB_AGENTS = new QualifiedName(
+			"net.enilink.platform.core.security", "agents");
+
 	static {
 		// change listener to propagate access control contexts for jobs
 		Job.getJobManager().addJobChangeListener(new JobChangeAdapter() {
@@ -55,6 +64,7 @@ public class SecurityUtil {
 			public void scheduled(IJobChangeEvent event) {
 				// attach context of current thread to job
 				event.getJob().setProperty(JOB_USER, getUser());
+				event.getJob().setProperty(JOB_AGENTS, getAgents());
 			}
 		});
 	}
@@ -69,6 +79,16 @@ public class SecurityUtil {
 		return new Subject(true,
 				Collections.singleton(new EnilinkPrincipal(user)),
 				Collections.emptySet(), Collections.emptySet());
+	}
+
+	public static Subject subjectForUser(URI user, Collection<URI> groups) {
+		Set<java.security.Principal> principals = new HashSet<>();
+		principals.add(new EnilinkPrincipal(user));
+		for (URI group : groups) {
+			principals.add(new EnilinkGroupPrincipal(group));
+		}
+		return new Subject(true, principals, Collections.emptySet(),
+				Collections.emptySet());
 	}
 
 	/**
@@ -120,6 +140,73 @@ public class SecurityUtil {
 	}
 
 	/**
+	 * Returns the current user followed by the groups of all
+	 * {@link EnilinkGroupPrincipal}s of the current subject. Access control
+	 * grants the union of the rights of these agents.
+	 */
+	@SuppressWarnings("unchecked")
+	public static List<URI> getAgents() {
+		Job job = Job.getJobManager().currentJob();
+		if (job != null) {
+			List<URI> agents = (List<URI>) job.getProperty(JOB_AGENTS);
+			if (agents != null) {
+				return agents;
+			}
+		}
+		List<URI> agents = new ArrayList<>();
+		agents.add(getUser());
+		Subject s = Subject.current();
+		if (s != null) {
+			s.getPrincipals(EnilinkGroupPrincipal.class).forEach(g -> agents.add(g.getId()));
+		}
+		return Collections.unmodifiableList(agents);
+	}
+
+	/**
+	 * Returns {@link #getAgents()} if <code>user</code> is the current user,
+	 * else only <code>user</code> since the groups of other users are unknown.
+	 */
+	public static List<URI> getAgents(URI user) {
+		return user.equals(getUser()) ? getAgents() : Collections.singletonList(user);
+	}
+
+	public static boolean isReadableBy(ISecureModelSet modelSet, IReference model,
+	                                   Collection<? extends IReference> agents) {
+		// checks each agent on its own, as ISecureModelSet caches the results
+		// per agent
+		return agents.stream().anyMatch(agent -> modelSet.isReadableBy(model, agent));
+	}
+
+	/**
+	 * Returns the strongest write mode of all <code>agents</code> or
+	 * <code>null</code> if none of them may write.
+	 */
+	public static IReference writeModeFor(ISecureModelSet modelSet, IReference model,
+	                                      Collection<? extends IReference> agents) {
+		IReference strongest = null;
+		for (IReference agent : agents) {
+			IReference mode = modelSet.writeModeFor(model, agent);
+			if (writeModeRank(mode) > writeModeRank(strongest)) {
+				strongest = mode;
+			}
+		}
+		return strongest;
+	}
+
+	private static int writeModeRank(IReference mode) {
+		if (WEBACL.MODE_CONTROL.equals(mode)) {
+			return 4;
+		} else if (WEBACL.MODE_WRITE.equals(mode)) {
+			return 3;
+		} else if (ENILINKACL.MODE_WRITERESTRICTED.equals(mode)) {
+			return 2;
+		} else if (WEBACL.MODE_APPEND.equals(mode)) {
+			return 1;
+		}
+		return 0;
+	}
+
+	/**
 	 * Determines if the current user has the requested type within the given
 	 * entity manager.
 	 *
@@ -144,6 +231,10 @@ public class SecurityUtil {
 	 * <code>group</code>, else <code>false</code>
 	 */
 	public static boolean isMemberOf(IEntityManager em, IReference group) {
+		if (getAgents().contains(group)) {
+			// membership from the current subject, e.g. a role of a token
+			return true;
+		}
 		URI user = getUser();
 		return em.find(group, Group.class).getFoafMember().contains(user) || em.createQuery(QUERY_MEMBER)
 				.setParameter("agent", user).setParameter("group", group).getBooleanResult();
