@@ -210,7 +210,9 @@ class Login {
           case Full(state) if state.method == currentMethod._2 => state
           case _ =>
             val state = new State
-            state.referer = S.referer flatMap { r => if (r.startsWith(S.hostAndPath)) Full(r) else Empty }
+            // return to the page given by the redirect parameter (see ModelAccess.loginUrl) or the referer,
+            // but only within this application to avoid open redirects
+            state.referer = (S.param("redirect") or S.referer) flatMap { r => if (r.startsWith(S.hostAndPath + "/")) Full(r) else Empty }
             state.method = currentMethod._2
             state.context = LoginContextFactory.createContext(state.method, LoginUtil.getJaasConfigUrl, state.handler)
             loginState.set(Full(state))
