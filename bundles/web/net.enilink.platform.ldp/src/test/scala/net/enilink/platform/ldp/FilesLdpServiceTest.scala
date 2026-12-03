@@ -16,6 +16,8 @@ import org.junit.jupiter.api.{AfterAll, BeforeAll, Test}
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
+import java.security.MessageDigest
+import java.util.HexFormat
 import java.util.Comparator
 import jakarta.servlet.http.HttpServletRequest
 import scala.compiletime.uninitialized
@@ -253,5 +255,87 @@ class FilesLdpServiceTest {
     val resp = request("DELETE", baseUrl, model())
     assertEquals(405, code(resp))
     assertEquals(List(FilesLdpService.CONTAINER_ALLOW), header(resp, "Allow"))
+  }
+
+  /** The key the file store computes for the given content. */
+  def sha256Key(data: String): String =
+    "sha256-" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data.getBytes(StandardCharsets.UTF_8)))
+
+  def put(key: String, data: String, m: URI = modelUri, slug: Option[String] = Some("put.txt"),
+          user: URI = alice): Box[BasicResponse] =
+    request("PUT", baseUrl + "/" + key, model(m), slug.map(s => Map("Slug" -> List(s))).getOrElse(Map.empty),
+      data.getBytes(StandardCharsets.UTF_8), "text/plain", user)
+
+  @Test
+  def putStoresVerifiedContentAndAttachesIt(): Unit = {
+    val key = sha256Key("put content")
+    val first = put(key, "put content")
+    assertEquals(201, code(first), text(first))
+    assertEquals(List(s"$baseUrl/$key?model=${urlEncode(modelUri.toString)}"), header(first, "Location"))
+    assertTrue(attached(key))
+    // PUT is idempotent
+    val again = put(key, "put content")
+    assertEquals(200, code(again), text(again))
+  }
+
+  @Test
+  def putKeepsNameWithoutSlug(): Unit = {
+    val key = sha256Key("named content")
+    assertEquals(201, code(put(key, "named content", slug = Some("named.txt"))))
+    assertEquals(200, code(put(key, "named content", slug = None)))
+    val download = request("GET", baseUrl + "/" + key, model())
+    assertTrue(header(download, "Content-Disposition").exists(_.contains("named.txt")),
+      header(download, "Content-Disposition").toString)
+  }
+
+  @Test
+  def putRejectsContentThatDoesntMatchKey(): Unit = {
+    val key = sha256Key("expected")
+    val resp = put(key, "something else")
+    assertEquals(422, code(resp), text(resp))
+    assertFalse(attached(key))
+  }
+
+  @Test
+  def knowingKeyDoesntAllowAttachingExistingContent(): Unit = {
+    // the content is attached to one model ...
+    val key = keyOf(header(post("confidential", m = otherModelUri), "Location").head)
+    // ... and can't be attached to another one without sending it
+    val resp = put(key, "")
+    assertEquals(422, code(resp), text(resp))
+    assertFalse(attached(key))
+    assertEquals(404, code(request("GET", baseUrl + "/" + key, model())))
+  }
+
+  @Test
+  def putRejectsInvalidKeys(): Unit = {
+    assertEquals(400, code(put("not-a-key", "x")))
+    assertEquals(400, code(put("sha1-" + "0" * 40, "x")))
+  }
+
+  @Test
+  def deleteRemovesAttachmentButKeepsContent(): Unit = {
+    val key = keyOf(header(post("to be removed"), "Location").head)
+    val resp = request("DELETE", baseUrl + "/" + key, model())
+    assertEquals(204, code(resp), text(resp))
+    assertFalse(attached(key))
+    assertEquals(404, code(request("GET", baseUrl + "/" + key, model())))
+    assertFalse(text(request("GET", baseUrl, model())).contains(key))
+    // other models may still refer to the content
+    assertTrue(Globals.fileStore.vend.exists(key))
+  }
+
+  @Test
+  def deleteOfUnattachedFileIsNotFound(): Unit = {
+    val key = keyOf(header(post("only in other model", m = otherModelUri), "Location").head)
+    assertEquals(404, code(request("DELETE", baseUrl + "/" + key, model())))
+    assertTrue(attached(key, otherModelUri))
+  }
+
+  @Test
+  def fileAllowsPutAndDelete(): Unit = {
+    val resp = request("OPTIONS", baseUrl + "/" + sha256Key("x"), Nil)
+    assertEquals(List(FilesLdpService.FILE_ALLOW), header(resp, "Allow"))
+    assertEquals(405, code(request("POST", baseUrl + "/" + sha256Key("x"), model(), data = "x".getBytes, ct = "text/plain")))
   }
 }

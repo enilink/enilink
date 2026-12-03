@@ -24,6 +24,10 @@ import scala.jdk.CollectionConverters.*
  * GET, HEAD        /files?model=M           container listing the files attached to M (read access to M)
  * POST             /files?model=M           store raw body or multipart parts and attach them to M (write access to M)
  * GET, HEAD        /files/{key}?model=M     content of a file attached to M (read access to M)
+ * PUT              /files/{key}?model=M     store the raw body under the client-computed key and attach it to M
+ *                                           (write access to M)
+ * DELETE           /files/{key}?model=M     remove the attachment from M, the content stays in the file store
+ *                                           until it is cleaned up (write access to M)
  * }}}
  *
  * Every request except OPTIONS needs the `model` parameter: access to a file is granted through the
@@ -45,7 +49,7 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
   val PREFIX = "files"
 
   val CONTAINER_ALLOW = "OPTIONS, HEAD, GET, POST"
-  val FILE_ALLOW = "OPTIONS, HEAD, GET"
+  val FILE_ALLOW = "OPTIONS, HEAD, GET, PUT, DELETE"
 
   val DCTERMS_EXTENT: URI = DCTERMS.DCTERMS.appendSegment("extent")
   val DCTERMS_CREATOR: URI = DCTERMS.DCTERMS.appendSegment("creator")
@@ -129,8 +133,34 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
         case None => FileService.notFound(key)
       }
     }
+    else if (t.put_?) FileService.requireUploadPermission(withModel(req, write = true)(put(key, req, _)))
+    else if (t.delete_?) withModel(req, write = true)(delete(key, _))
     else methodNotAllowed(FILE_ALLOW)
   }
+
+  /**
+   * Stores the raw body under the key that the client computed and attaches it to the model. The body is
+   * verified even if the content already exists. Responds with `201 Created` if the file was newly attached
+   * to the model, else with `200 OK`.
+   */
+  protected def put(key: String, req: Req, model: IModel): LiftResponse = {
+    val (stored, _) = FileService.putBody(key, req)
+    // without a Slug header, keep the name under which the file is already attached
+    val upload = attachment(model, key).flatMap(m => Option(m.fileName)).filter(_ => req.header("Slug").isEmpty)
+      .fold(stored)(name => stored.copy(fileName = name))
+    val created = attach(model, upload)
+    val url = fileUrl(req, key, model.getURI).toString
+    JsonResponse(upload.toJson(url), ("Location" -> url) :: FileService.responseHeaders, FileService.responseCookies,
+      if (created) 201 else 200)
+  }
+
+  /** Removes the attachment from the model. Responds with `204 No Content` or `404` if it isn't attached. */
+  protected def delete(key: String, model: IModel): LiftResponse =
+    if (attachment(model, key).isEmpty) FileService.notFound(key)
+    else {
+      detach(model, key)
+      InMemoryResponse(Array(), FileService.responseHeaders, FileService.responseCookies, 204)
+    }
 
   // ---- attachments ----
 
@@ -164,9 +194,7 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
     val blob = blobUri(upload.key).openOrThrowException("keys returned by the file store are valid")
     val manager = model.getManager
     val existing = manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE)
-    val tx = manager.getTransaction
-    try {
-      tx.begin()
+    inTransaction(model, s"You may not attach files to model ${model.getURI}.") {
       if (existing) manager.remove(replacedProperties.map(p => new StatementPattern(blob, p, null)).asJava)
       val stmts = List(
         new Statement(blob, DCTERMS.DCTERMS_PROPERTY_FORMAT, new Literal(upload.contentType)),
@@ -178,17 +206,42 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
           Option(Globals.contextUser.vend).filter(_ != Globals.UNKNOWN_USER)
             .map(user => new Statement(blob, DCTERMS_CREATOR, user)).toList)
       manager.add(stmts.asJava)
+    }
+    !existing
+  }
+
+  /**
+   * Removes the attachment record from the model. Other statements that refer to the blob are kept, but the
+   * file can't be accessed through this model anymore. The content stays in the file store, since other models
+   * may refer to it.
+   */
+  protected def detach(model: IModel, key: String): Unit = {
+    val blob = blobUri(key).openOrThrowException("only attached keys are detached")
+    inTransaction(model, s"You may not remove files from model ${model.getURI}.") {
+      model.getManager.remove(List(new StatementPattern(blob, null, null)).asJava)
+    }
+  }
+
+  /**
+   * Runs `f` in a transaction of the model's manager. Changes rejected by the model's ACLs are reported as
+   * `403 Forbidden` with the given message.
+   */
+  private def inTransaction[A](model: IModel, forbidden: String)(f: => A): A = {
+    val tx = model.getManager.getTransaction
+    try {
+      tx.begin()
+      val result = f
       tx.commit()
+      result
     } catch {
       case e: KommaException =>
         if (tx.isActive) tx.rollback()
-        logger.debug(s"Attaching ${upload.key} to ${model.getURI} failed", e)
-        throw new ProblemException(403, "Forbidden", s"You may not attach files to model ${model.getURI}.")
+        logger.debug(s"Changing ${model.getURI} failed", e)
+        throw new ProblemException(403, "Forbidden", forbidden)
       case e: Throwable =>
         if (tx.isActive) tx.rollback()
         throw e
     }
-    !existing
   }
 
   // ---- helpers ----
