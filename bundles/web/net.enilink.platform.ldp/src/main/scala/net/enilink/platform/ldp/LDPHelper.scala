@@ -50,8 +50,6 @@ class LDPHelper extends RestHelper {
   // FIXME add this parameter to configurations
   val TIME_SLOT = 60000
 
-  val requestCounts = scala.collection.mutable.Map[String, Int]()
-  var reqNr: Int = 0; //LDP servers that allow member creation via POST SHOULD NOT re-use URIs (also if resource deleted).
   var createNewFromPut = false // to know if the new created resource from POST or PUT
 
   // turtle/json-ld distinction is made by tjSel and using the Convertible in cvt below
@@ -321,6 +319,23 @@ class LDPHelper extends RestHelper {
   }
 
   /**
+   * A URI for a new member of the container that isn't in use: the segment with a random suffix. LDP servers
+   * should not reuse URIs, even those of deleted resources, which a counter or the plain segment can't ensure
+   * since nothing is left of deleted resources.
+   */
+  protected def newMemberUri(container: URI, segment: String, m: IModel): URI =
+    Iterator.continually {
+      container.appendLocalPart(segment + "-" + f"${java.util.concurrent.ThreadLocalRandom.current.nextInt()}%08x")
+    }.find(uri => !isInUse(uri, m)).get
+
+  /** Tests if a URI is used as a resource in the model or as a model of the model set. */
+  protected def isInUse(uri: URI, m: IModel): Boolean = {
+    val manager = m.getManager
+    manager.hasMatch(uri, null, null) || manager.hasMatch(null, null, uri) ||
+      Option(m.getModelSet.getModel(uri, false)).isDefined
+  }
+
+  /**
    * Turns a name into a URI segment: accents are removed and all other characters except `A-Z a-z 0-9 - _ .`
    * are replaced with `-`.
    */
@@ -335,15 +350,14 @@ class LDPHelper extends RestHelper {
     } else {
       DEFAULT_NAME
     }
-    reqNr += 1
 
     // Slug headers are percent-encoded UTF-8 (RFC 5023)
     val slug = req.header(SLUG).toOption.map(FileService.decodeSlug)
 
-    def requestedSlug = (uriSegment(slug.getOrElse(defaultName)), reqNr)
+    val segment = uriSegment(slug.getOrElse(defaultName))
 
     // the readable name of a binary resource, the URI only keeps the ASCII letters of it
-    def requestedFileName = slug.flatMap(FileService.cleanFileName).getOrElse(requestedSlug._1)
+    def requestedFileName = slug.flatMap(FileService.cleanFileName).getOrElse(segment)
 
     // the container that the new Resource will be added to it
     def requestedUri = if (fromPut) {
@@ -387,15 +401,11 @@ class LDPHelper extends RestHelper {
       }.openOr(false)
     }
 
-    // LDP servers that allow member creation via POST SHOULD NOT re-use URIs. also if the resource was deleted
-    val resourceName = if (fromPut) {
-      requestedSlug._1
-    } else {
-      requestedSlug._1 + "-" + requestedSlug._2
-    }
-
     def createRdfResource[C <: LdpContainer, RH <: RdfResourceHandler, CH <: ContainerHandler](container: C, m: IModel, resConf: RH, containerConf: CH): Box[Convertible] = {
-      val resourceUri = container.getURI.appendLocalPart(resourceName)
+      // PUT creates the resource under the requested URI, POST under a new one
+      val resourceUri =
+        if (fromPut) container.getURI.appendLocalPart(segment)
+        else newMemberUri(container.getURI, segment, m)
       getBodyEntity(req, resourceUri.toString) match {
         case Left(rdf) =>
           val body = new ReqBodyHelper(rdf, resourceUri)
