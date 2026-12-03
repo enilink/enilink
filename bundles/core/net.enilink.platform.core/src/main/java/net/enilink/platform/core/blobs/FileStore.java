@@ -170,6 +170,13 @@ public class FileStore {
 	}
 
 	/**
+	 * The root directory of this store.
+	 */
+	public Path getRoot() {
+		return root;
+	}
+
+	/**
 	 * The algorithm used for hashing new content.
 	 */
 	public Algorithm getAlgorithm() {

@@ -1,7 +1,7 @@
 package net.enilink.platform.ldp
 
 import com.google.inject.Guice
-import net.enilink.komma.core.{KommaModule, URI, URIs}
+import net.enilink.komma.core.{ILiteral, KommaModule, Literal, Statement, URI, URIs}
 import net.enilink.komma.model.*
 import net.enilink.platform.core.blobs.FileStore
 import net.enilink.platform.lift.util.Globals
@@ -21,6 +21,7 @@ import java.util.HexFormat
 import java.util.Comparator
 import jakarta.servlet.http.HttpServletRequest
 import scala.compiletime.uninitialized
+import scala.jdk.CollectionConverters.*
 
 object FilesLdpServiceTest {
   var modelSet: IModelSet = uninitialized
@@ -338,5 +339,71 @@ class FilesLdpServiceTest {
     val resp = request("OPTIONS", baseUrl + "/" + sha256Key("x"), Nil)
     assertEquals(List(FilesLdpService.FILE_ALLOW), header(resp, "Allow"))
     assertEquals(405, code(request("POST", baseUrl + "/" + sha256Key("x"), model(), data = "x".getBytes, ct = "text/plain")))
+  }
+
+  /** Writes statements to a model directly, like a user with write access could do with SPARQL. */
+  def write(m: URI, stmts: Statement*): Unit = {
+    val uow = modelSet.getUnitOfWork
+    uow.begin()
+    try modelSet.getModel(m, false).getManager.add(stmts.asJava)
+    finally uow.end()
+  }
+
+  def proofOf(key: String, m: URI): String = {
+    val uow = modelSet.getUnitOfWork
+    uow.begin()
+    try modelSet.getModel(m, false).getManager
+      .matchAsserted(URIs.createURI("blobs:" + key), AttachmentProof.PROPERTY, null).toList.asScala
+      .map(_.getObject.asInstanceOf[ILiteral].getLabel).toList
+    finally uow.end()
+  }.headOption.getOrElse(fail(s"No proof for $key in $m"))
+
+  def forge(key: String, m: URI, proof: Option[String]): Unit = {
+    val blob = URIs.createURI("blobs:" + key)
+    write(m, (List(
+      new Statement(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
+      new Statement(blob, DCTERMS.DCTERMS_PROPERTY_TITLE, new Literal("forged.txt"))) ++
+      proof.map(p => new Statement(blob, AttachmentProof.PROPERTY, new Literal(p))))*)
+  }
+
+  @Test
+  def attachmentsHaveAProof(): Unit = {
+    val key = keyOf(header(post("with proof"), "Location").head)
+    assertTrue(AttachmentProof.verify(Globals.fileStore.vend, modelUri, key, proofOf(key, modelUri)))
+    assertTrue(Files.isRegularFile(storeDir.resolve(AttachmentProof.SECRET_FILE)))
+  }
+
+  @Test
+  def recordsWithoutProofDontGrantAccess(): Unit = {
+    // the content is attached to another model ...
+    val key = keyOf(header(post("forged without proof", m = otherModelUri), "Location").head)
+    // ... and a user who knows the key writes an attachment record into a model they can change
+    forge(key, modelUri, None)
+    assertEquals(404, code(request("GET", baseUrl + "/" + key, model())))
+    assertEquals(404, code(request("DELETE", baseUrl + "/" + key, model())))
+    assertFalse(text(request("GET", baseUrl, model())).contains(key))
+  }
+
+  @Test
+  def proofsOfOtherModelsAreInvalid(): Unit = {
+    val key = keyOf(header(post("forged with copied proof", m = otherModelUri), "Location").head)
+    forge(key, modelUri, Some(proofOf(key, otherModelUri)))
+    assertEquals(404, code(request("GET", baseUrl + "/" + key, model())))
+    forge(key, modelUri, Some("hmac-sha256:invalid"))
+    assertEquals(404, code(request("GET", baseUrl + "/" + key, model())))
+  }
+
+  @Test
+  def uploadReplacesRecordWithoutProof(): Unit = {
+    val key = sha256Key("uploaded after forgery")
+    forge(key, modelUri, Some("hmac-sha256:invalid"))
+    val resp = put(key, "uploaded after forgery", slug = Some("real.txt"))
+    assertEquals(201, code(resp), text(resp))
+    val download = request("GET", baseUrl + "/" + key, model())
+    assertEquals("uploaded after forgery", text(download))
+    assertEquals(200, code(download))
+    assertTrue(header(download, "Content-Disposition").exists(_.contains("real.txt")),
+      header(download, "Content-Disposition").toString)
+    assertTrue(AttachmentProof.verify(Globals.fileStore.vend, modelUri, key, proofOf(key, modelUri)))
   }
 }

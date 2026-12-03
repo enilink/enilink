@@ -40,11 +40,14 @@ import scala.jdk.CollectionConverters.*
  * {{{
  * <blobs:sha256-…> a ldp:NonRDFSource ;
  *     dcterms:format "image/png" ; dcterms:title "diagram.png" ; dcterms:extent 48213 ;
- *     dcterms:created "…"^^xsd:dateTime ; dcterms:creator <user> .
+ *     dcterms:created "…"^^xsd:dateTime ; dcterms:creator <user> ;
+ *     files:attachmentProof "hmac-sha256:…" .
  * }}}
  *
  * Content is always uploaded (or verified against a client-computed key) before it is attached,
- * so knowing a key is not enough to gain access to the content.
+ * so knowing a key is not enough to gain access to the content. Since users who can write a model may
+ * also add such records by other means, e.g. with SPARQL, only records with a valid [[AttachmentProof]]
+ * count as attachments.
  */
 object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
   val PREFIX = "files"
@@ -57,6 +60,10 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
 
   /** Attachment properties that are replaced when a file is attached again. */
   private val replacedProperties = List(DCTERMS.DCTERMS_PROPERTY_FORMAT, DCTERMS.DCTERMS_PROPERTY_TITLE, DCTERMS_EXTENT)
+
+  /** Properties of an attachment record, which are replaced if the record has no valid proof. */
+  private val recordProperties = replacedProperties ++
+    List(DCTERMS.DCTERMS_PROPERTY_CREATED, DCTERMS_CREATOR, AttachmentProof.PROPERTY)
 
   private def isContainerPath(path: List[String]): Boolean = path match {
     case PREFIX :: Nil | PREFIX :: "index" :: Nil => true
@@ -169,12 +176,27 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
   protected def attachments(model: IModel): List[IReference] =
     model.getManager.matchAsserted(null, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE).toList.asScala.toList
       .map(_.getSubject)
-      .filter(s => s.getURI != null && s.getURI.scheme == "blobs")
-      .distinct.sortBy(_.toString)
+      .collect { case s if s.getURI != null && s.getURI.scheme == "blobs" => s.getURI }
+      .distinct.filter(isAttached(model, _)).sortBy(_.toString)
+
+  /**
+   * Tests if the blob is attached to the model: the model must contain a record for it with a valid proof,
+   * since records without one may have been written by other means than this service.
+   */
+  protected def isAttached(model: IModel, blob: URI): Boolean = {
+    val manager = model.getManager
+    manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE) &&
+      manager.matchAsserted(blob, AttachmentProof.PROPERTY, null).toList.asScala.exists { stmt =>
+        stmt.getObject match {
+          case l: ILiteral => AttachmentProof.verify(Globals.fileStore.vend, model.getURI, blob.opaquePart, l.getLabel)
+          case _ => false
+        }
+      }
+  }
 
   /** Metadata of a blob if it is attached to the model. */
   protected def attachment(model: IModel, key: String): Option[FileMeta] =
-    blobUri(key).filter(b => model.getManager.hasMatchAsserted(b, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE)).map { blob =>
+    blobUri(key).filter(isAttached(model, _)).map { blob =>
       val stmts = describe(model, blob)
 
       def literal(p: URI) = stmts.find(_.getPredicate == p).map(_.getObject).collect {
@@ -186,24 +208,30 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
     }
 
   /**
-   * Records an attachment in the model. The changes are made as the current user and are therefore
-   * subject to the model's ACLs.
+   * Records an attachment in the model, with a proof that it was made by this service. A record without
+   * a valid proof is replaced. The changes are made as the current user and are therefore subject to the
+   * model's ACLs.
    *
    * @return `true` if the file was newly attached, `false` if only its metadata was updated
    */
   protected def attach(model: IModel, upload: Upload): Boolean = {
     val blob = blobUri(upload.key).openOrThrowException("keys returned by the file store are valid")
     val manager = model.getManager
-    val existing = manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE)
+    val existing = isAttached(model, blob)
     inTransaction(model, s"You may not attach files to model ${model.getURI}.") {
       if (existing) manager.remove(replacedProperties.map(p => new StatementPattern(blob, p, null)).asJava)
+      else if (manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE))
+        manager.remove((new StatementPattern(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE) ::
+          recordProperties.map(p => new StatementPattern(blob, p, null))).asJava)
       val stmts = List(
         new Statement(blob, DCTERMS.DCTERMS_PROPERTY_FORMAT, new Literal(upload.contentType)),
         new Statement(blob, DCTERMS.DCTERMS_PROPERTY_TITLE, new Literal(upload.fileName)),
         new Statement(blob, DCTERMS_EXTENT, new Literal(upload.size.toString, XMLSCHEMA.TYPE_LONG))) ++
         (if (existing) Nil else List(
           new Statement(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
-          new Statement(blob, DCTERMS.DCTERMS_PROPERTY_CREATED, new Literal(Instant.now.toString, XMLSCHEMA.TYPE_DATETIME))) ++
+          new Statement(blob, DCTERMS.DCTERMS_PROPERTY_CREATED, new Literal(Instant.now.toString, XMLSCHEMA.TYPE_DATETIME)),
+          new Statement(blob, AttachmentProof.PROPERTY,
+            new Literal(AttachmentProof.create(Globals.fileStore.vend, model.getURI, upload.key)))) ++
           Option(Globals.contextUser.vend).filter(_ != Globals.UNKNOWN_USER)
             .map(user => new Statement(blob, DCTERMS_CREATOR, user)).toList)
       manager.add(stmts.asJava)
