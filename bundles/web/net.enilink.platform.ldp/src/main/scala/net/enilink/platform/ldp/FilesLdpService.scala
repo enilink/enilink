@@ -2,19 +2,16 @@ package net.enilink.platform.ldp
 
 import net.enilink.komma.core.*
 import net.enilink.komma.model.IModel
-import net.enilink.platform.core.blobs.FileStore
 import net.enilink.platform.lift.rest.FileService
 import net.enilink.platform.lift.rest.FileService.{FileMeta, ProblemException, Upload}
 import net.enilink.platform.lift.util.{Globals, ModelAccess}
 import net.enilink.platform.lift.util.ModelAccess.Denial
 import net.enilink.vocab.rdf.RDF
-import net.enilink.vocab.xmlschema.XMLSCHEMA
-import net.liftweb.common.{Box, Empty, Full, Loggable}
+import net.liftweb.common.{Box, Full, Loggable}
 import net.liftweb.http.*
 import net.liftweb.util.Helpers.{tryo, urlEncode}
 import org.json4s.JArray
 
-import java.time.Instant
 import scala.jdk.CollectionConverters.*
 
 /**
@@ -36,34 +33,13 @@ import scala.jdk.CollectionConverters.*
  * only once and may be shared by models with different ACLs. Models that can't be read are reported as
  * missing, like files that aren't attached to the model.
  *
- * Each attachment is recorded in the model itself:
- * {{{
- * <blobs:sha256-…> a ldp:NonRDFSource ;
- *     dcterms:format "image/png" ; dcterms:title "diagram.png" ; dcterms:extent 48213 ;
- *     dcterms:created "…"^^xsd:dateTime ; dcterms:creator <user> ;
- *     files:attachmentProof "hmac-sha256:…" .
- * }}}
- *
- * Content is always uploaded (or verified against a client-computed key) before it is attached,
- * so knowing a key is not enough to gain access to the content. Since users who can write a model may
- * also add such records by other means, e.g. with SPARQL, only records with a valid [[AttachmentProof]]
- * count as attachments.
+ * Attachments are recorded in the model itself, see [[Attachments]].
  */
 object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
   val PREFIX = "files"
 
   val CONTAINER_ALLOW = "OPTIONS, HEAD, GET, POST"
   val FILE_ALLOW = "OPTIONS, HEAD, GET, PUT, DELETE"
-
-  val DCTERMS_EXTENT: URI = DCTERMS.DCTERMS.appendSegment("extent")
-  val DCTERMS_CREATOR: URI = DCTERMS.DCTERMS.appendSegment("creator")
-
-  /** Attachment properties that are replaced when a file is attached again. */
-  private val replacedProperties = List(DCTERMS.DCTERMS_PROPERTY_FORMAT, DCTERMS.DCTERMS_PROPERTY_TITLE, DCTERMS_EXTENT)
-
-  /** Properties of an attachment record, which are replaced if the record has no valid proof. */
-  private val recordProperties = replacedProperties ++
-    List(DCTERMS.DCTERMS_PROPERTY_CREATED, DCTERMS_CREATOR, AttachmentProof.PROPERTY)
 
   private def isContainerPath(path: List[String]): Boolean = path match {
     case PREFIX :: Nil | PREFIX :: "index" :: Nil => true
@@ -173,30 +149,11 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
   // ---- attachments ----
 
   /** The blobs attached to the model, sorted by key. */
-  protected def attachments(model: IModel): List[IReference] =
-    model.getManager.matchAsserted(null, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE).toList.asScala.toList
-      .map(_.getSubject)
-      .collect { case s if s.getURI != null && s.getURI.scheme == "blobs" => s.getURI }
-      .distinct.filter(isAttached(model, _)).sortBy(_.toString)
-
-  /**
-   * Tests if the blob is attached to the model: the model must contain a record for it with a valid proof,
-   * since records without one may have been written by other means than this service.
-   */
-  protected def isAttached(model: IModel, blob: URI): Boolean = {
-    val manager = model.getManager
-    manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE) &&
-      manager.matchAsserted(blob, AttachmentProof.PROPERTY, null).toList.asScala.exists { stmt =>
-        stmt.getObject match {
-          case l: ILiteral => AttachmentProof.verify(Globals.fileStore.vend, model.getURI, blob.opaquePart, l.getLabel)
-          case _ => false
-        }
-      }
-  }
+  protected def attachments(model: IModel): List[URI] = Attachments.list(model)
 
   /** Metadata of a blob if it is attached to the model. */
   protected def attachment(model: IModel, key: String): Option[FileMeta] =
-    blobUri(key).filter(isAttached(model, _)).map { blob =>
+    blobUri(key).filter(Attachments.isAttached(model, _)).map { blob =>
       val stmts = describe(model, blob)
 
       def literal(p: URI) = stmts.find(_.getPredicate == p).map(_.getObject).collect {
@@ -208,48 +165,20 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
     }
 
   /**
-   * Records an attachment in the model, with a proof that it was made by this service. A record without
-   * a valid proof is replaced. The changes are made as the current user and are therefore subject to the
-   * model's ACLs.
+   * Records an attachment in the model, see [[Attachments.attach]].
    *
    * @return `true` if the file was newly attached, `false` if only its metadata was updated
    */
-  protected def attach(model: IModel, upload: Upload): Boolean = {
-    val blob = blobUri(upload.key).openOrThrowException("keys returned by the file store are valid")
-    val manager = model.getManager
-    val existing = isAttached(model, blob)
+  protected def attach(model: IModel, upload: Upload): Boolean =
     inTransaction(model, s"You may not attach files to model ${model.getURI}.") {
-      if (existing) manager.remove(replacedProperties.map(p => new StatementPattern(blob, p, null)).asJava)
-      else if (manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE))
-        manager.remove((new StatementPattern(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE) ::
-          recordProperties.map(p => new StatementPattern(blob, p, null))).asJava)
-      val stmts = List(
-        new Statement(blob, DCTERMS.DCTERMS_PROPERTY_FORMAT, new Literal(upload.contentType)),
-        new Statement(blob, DCTERMS.DCTERMS_PROPERTY_TITLE, new Literal(upload.fileName)),
-        new Statement(blob, DCTERMS_EXTENT, new Literal(upload.size.toString, XMLSCHEMA.TYPE_LONG))) ++
-        (if (existing) Nil else List(
-          new Statement(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
-          new Statement(blob, DCTERMS.DCTERMS_PROPERTY_CREATED, new Literal(Instant.now.toString, XMLSCHEMA.TYPE_DATETIME)),
-          new Statement(blob, AttachmentProof.PROPERTY,
-            new Literal(AttachmentProof.create(Globals.fileStore.vend, model.getURI, upload.key)))) ++
-          Option(Globals.contextUser.vend).filter(_ != Globals.UNKNOWN_USER)
-            .map(user => new Statement(blob, DCTERMS_CREATOR, user)).toList)
-      manager.add(stmts.asJava)
+      Attachments.attach(model, upload.key, upload.contentType, upload.fileName, upload.size)
     }
-    !existing
-  }
 
-  /**
-   * Removes the attachment record from the model. Other statements that refer to the blob are kept, but the
-   * file can't be accessed through this model anymore. The content stays in the file store, since other models
-   * may refer to it.
-   */
-  protected def detach(model: IModel, key: String): Unit = {
-    val blob = blobUri(key).openOrThrowException("only attached keys are detached")
+  /** Removes the attachment record from the model, see [[Attachments.detach]]. */
+  protected def detach(model: IModel, key: String): Unit =
     inTransaction(model, s"You may not remove files from model ${model.getURI}.") {
-      model.getManager.remove(List(new StatementPattern(blob, null, null)).asJava)
+      Attachments.detach(model, key)
     }
-  }
 
   /**
    * Runs `f` in a transaction of the model's manager. Changes rejected by the model's ACLs are reported as
@@ -308,9 +237,7 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
     case Denial.NotFound => FileService.problem(404, "Not found", s"Model $model not found.")
   }
 
-  protected def blobUri(key: String): Box[URI] =
-    if (FileStore.isValidKey(key)) tryo(URIs.createURI("blobs:" + key))
-    else Empty
+  protected def blobUri(key: String): Box[URI] = Attachments.blobUri(key)
 
   protected def containerUrl(req: Req, model: URI): URI =
     URIs.createURI(s"${req.hostAndPath}/$PREFIX?model=${urlEncode(model.toString)}")
