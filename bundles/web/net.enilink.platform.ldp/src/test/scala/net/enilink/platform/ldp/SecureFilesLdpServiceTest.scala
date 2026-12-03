@@ -205,4 +205,22 @@ class SecureFilesLdpServiceTest {
     assertEquals(204, code(request(bob, "DELETE", fileUrl)))
     assertEquals(404, code(request(alice, "GET", fileUrl)))
   }
+
+  @Test
+  def writersCannotAttachKnownKeysWithSparql(): Unit = {
+    // content that bob may not read, e.g. attached to a model he can't access
+    val key = Globals.fileStore.vend.store("not for bob".getBytes(StandardCharsets.UTF_8))
+    val uow = modelSet.getUnitOfWork
+    uow.begin()
+    try {
+      Subject.callAs(SecurityUtil.subjectForUser(bob), () =>
+        modelSet.getModel(modelUri, false).getManager.createUpdate(
+          s"""INSERT DATA { <blobs:$key> a <${LDP.TYPE_NONRDFSOURCE}> ;
+             |  <${AttachmentProof.PROPERTY}> "hmac-sha256:forged" }""".stripMargin,
+          modelUri.toString, false).execute())
+    } finally {
+      uow.end()
+    }
+    assertEquals(404, code(request(bob, "GET", baseUrl + "/" + key)))
+  }
 }
