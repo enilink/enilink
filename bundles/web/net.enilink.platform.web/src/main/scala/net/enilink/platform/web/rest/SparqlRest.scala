@@ -259,7 +259,6 @@ class SparqlRest extends RestHelper with CorsHelper with Loggable {
     case ModelAccess.Denial.Unauthorized =>
       plainTextResponse(401, "UNAUTHORIZED: Log in to access model " + modelUri + ".", List(ModelAccess.AuthenticateChallenge))
     case ModelAccess.Denial.NotFound => plainTextResponse(404, "MODEL_NOT_FOUND: No model found for the given identifier.")
-    case ModelAccess.Denial.Forbidden => plainTextResponse(403, "FORBIDDEN: You don't have permissions to access " + modelUri + ".")
     case other => ModelAccess.response(other, modelUri, responseHeaders)
   }
 

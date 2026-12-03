@@ -48,10 +48,10 @@ class ModelAccessTest {
   }
 
   @Test
-  def loggedInUsersGet404ForApisAnd403ForPages(): Unit = {
-    assertEquals(Denial.NotFound, as(alice)(ModelAccess.denial(req("application/json"))))
-    assertEquals(Denial.NotFound, as(alice)(ModelAccess.denial(req("*/*"))))
-    assertEquals(Denial.Forbidden, as(alice)(ModelAccess.denial(req(browserAccept))))
+  def loggedInUsersGet404(): Unit = {
+    for (accept <- List("application/json", "*/*", browserAccept)) {
+      assertEquals(Denial.NotFound, as(alice)(ModelAccess.denial(req(accept))), accept)
+    }
   }
 
   @Test
@@ -77,6 +77,5 @@ class ModelAccessTest {
 
     assertTrue(check(Denial.Unauthorized, 401).headers.contains(ModelAccess.AuthenticateChallenge))
     assertFalse(check(Denial.NotFound, 404).headers.contains(ModelAccess.AuthenticateChallenge))
-    check(Denial.Forbidden, 403)
   }
 }
