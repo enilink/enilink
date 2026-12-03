@@ -267,32 +267,46 @@ class SparqlRestTest {
     assertPlainTextError(Some(response.toResponse), 400, "MALFORMED_QUERY:")
   }
 
-  @Test
-  def forbiddenModelAccessStillReturns403(): Unit = {
+  /** Runs a query against a model that exists in a secure model set but can't be read. */
+  def queryUnreadableModel(user: URI): Box[BasicResponse] = {
     val forbiddenModelUri = MODELS.NAMESPACE_URI.appendFragment("forbidden-model")
-    val contextModelSet = Mockito.mock(classOf[IModelSet])
     val secureModelSet = Mockito.mock(classOf[ISecureModelSet])
     val model = Mockito.mock(classOf[IModel])
 
-    Mockito.when(contextModelSet.getModel(mEq(forbiddenModelUri), mEq(false))).thenReturn(model)
+    Mockito.when(secureModelSet.getModel(mEq(forbiddenModelUri), mEq(false))).thenReturn(model)
     Mockito.when(model.getURI).thenReturn(forbiddenModelUri)
     Mockito.when(model.getModelSet).thenReturn(secureModelSet)
     Mockito.when(secureModelSet.isReadableBy(mAny(), mAny())).thenReturn(false)
     val uow = Mockito.mock(classOf[IUnitOfWork])
-    Mockito.when(contextModelSet.getUnitOfWork).thenReturn(uow)
+    Mockito.when(secureModelSet.getUnitOfWork).thenReturn(uow)
 
-    Globals.contextModelSet.default.set(Full(contextModelSet))
+    Globals.contextModelSet.default.set(Full(secureModelSet))
     try {
       val req = new MockHttpServletRequest(baseUrl) {
         method = "GET"
         parameters = List("query" -> "SELECT ?s WHERE { ?s ?p ?o }", "model" -> forbiddenModelUri.toString)
         headers = Map("Accept" -> List("application/sparql-results+json"))
       }
-      val response = sparqlRest(toReq(req))().map(_.toResponse)
-      assertPlainTextError(response, 403, "FORBIDDEN: You don't have permissions to access")
+      Globals.contextUser.doWith(user) {
+        sparqlRest(toReq(req))().map(_.toResponse)
+      }
     } finally {
       Globals.contextModelSet.default.set(Full(SparqlRestTest.modelSet))
     }
+  }
+
+  @Test
+  def unreadableModelAsksAnonymousUsersToLogIn(): Unit = {
+    val response = queryUnreadableModel(Globals.UNKNOWN_USER)
+    assertPlainTextError(response, 401, "UNAUTHORIZED:")
+    assertEquals(List("Basic realm=\"enilink\""),
+      response.toList.flatMap(_.headers).collect { case ("WWW-Authenticate", v) => v })
+  }
+
+  @Test
+  def unreadableModelIsNotFoundForLoggedInUsers(): Unit = {
+    val response = queryUnreadableModel(URIs.createURI("enilink:user:alice"))
+    assertPlainTextError(response, 404, "MODEL_NOT_FOUND:")
   }
 
   @Test

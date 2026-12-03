@@ -3,7 +3,7 @@ package net.enilink.platform.web.rest
 import net.enilink.komma.core.{KommaException, URI, URIs}
 import net.enilink.komma.model.{IModel, ModelPlugin}
 import net.enilink.platform.lift.rest.CorsHelper
-import net.enilink.platform.lift.util.NotAllowedModel
+import net.enilink.platform.lift.util.{Globals, ModelAccess, NotAllowedModel}
 import net.liftweb.common.Box.{box2Option, option2Box}
 import net.liftweb.common.{Box, Empty, Failure, Full}
 import net.liftweb.http.rest.RestHelper
@@ -99,8 +99,8 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
    * Serialize and return RDF data according to the requested content type.
    */
   def serveRdf(r: Req, modelUri: URI): Box[LiftResponse] = {
-    getModel(modelUri).dmap(Full(NotFoundResponse("Model " + modelUri + " not found.")): Box[LiftResponse]) {
-      case model@NotAllowedModel(_) => Full(ForbiddenResponse("You don't have permissions to access " + model.getURI + "."))
+    getModel(modelUri).dmap(Full(missing(r, modelUri)): Box[LiftResponse]) {
+      case model@NotAllowedModel(_) => Full(denied(r, model.getURI))
       case model => getResponseContentType(r) map (_.getDefaultDescription) match {
         case Some(cd) if "true".equals(String.valueOf(cd.getProperty(hasWriter))) =>
           // start unit of work here to avoid closing by loan wrapper
@@ -127,7 +127,7 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
 
   def uploadRdf(r: Req, modelUri: URI, contentDescription: IContentDescription, in: InputStream): Box[LiftResponse] = {
     getOrCreateModel(modelUri) map {
-      case NotAllowedModel(_) => ForbiddenResponse("You don't have permissions to access " + modelUri + ".")
+      case NotAllowedModel(_) => denied(r, modelUri)
       case model =>
         try {
           model.load(in, Map(IModel.OPTION_CONTENT_DESCRIPTION -> contentDescription).asJava)
@@ -142,9 +142,7 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
 
   def clearModel(r: Req, modelUri: URI): Box[LiftResponse] = {
     getModel(modelUri) map {
-      case NotAllowedModel(_) =>
-        // access to model is not allowed
-        ForbiddenResponse("You don't have permissions to access " + modelUri + ".")
+      case NotAllowedModel(_) => denied(r, modelUri)
       case model =>
         // model exists, clear it
         model.getManager.clear()
@@ -154,8 +152,8 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
   }
 
   def deleteModel(r: Req, modelUri: URI): Box[LiftResponse] = {
-    getModel(modelUri).dmap(Full(NotFoundResponse("Model " + modelUri + " not found.")): Box[LiftResponse]) {
-      case model@NotAllowedModel(_) => Full(ForbiddenResponse("You don't have permissions to access " + model.getURI + "."))
+    getModel(modelUri).dmap(Full(missing(r, modelUri)): Box[LiftResponse]) {
+      case model@NotAllowedModel(_) => Full(denied(r, model.getURI))
       case model =>
         val modelSet = model.getModelSet
         val changeSupport = modelSet.getDataChangeSupport
@@ -171,6 +169,14 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
         Full(OkResponse())
     }
   }
+
+  /** Response for a model that the current user may not read. */
+  protected def denied(r: Req, modelUri: URI): LiftResponse =
+    ModelAccess.response(ModelAccess.denial(r), modelUri, responseHeaders)
+
+  /** Response for a model that doesn't exist. */
+  protected def missing(r: Req, modelUri: URI): LiftResponse =
+    ModelAccess.response(ModelAccess.missing(r, Globals.contextModelSet.vend.toOption), modelUri, responseHeaders)
 
   def validModel(modelName: List[String]): Boolean = modelName.nonEmpty && modelName != List("index") || S.param("model").isDefined
 
@@ -223,7 +229,7 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
                 // this is a multipart/form-data request
                 val modelUri = getModelUri(req)
                 getOrCreateModel(modelUri) map {
-                  case NotAllowedModel(_) => ForbiddenResponse("You don't have permissions to access " + modelUri + ".")
+                  case NotAllowedModel(_) => denied(req, modelUri)
                   case model =>
                     // individually upload each file but stop at first error
                     req.uploadedFiles.foldLeft(Empty: Box[LiftResponse]) { case (prevErrorResponse, f) =>

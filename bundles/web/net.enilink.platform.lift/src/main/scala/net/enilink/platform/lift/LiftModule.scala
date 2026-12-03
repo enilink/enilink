@@ -4,7 +4,7 @@ import net.enilink.komma.core.{BlankNode, IUnitOfWork, URIs}
 import net.enilink.platform.core.security.SecurityUtil
 import net.enilink.platform.lift.html.Html5ParserWithRDFaPrefixes
 import net.enilink.platform.lift.rest.FileService
-import net.enilink.platform.lift.util.{CurrentContext, Globals, NotAllowedModel, RdfContext}
+import net.enilink.platform.lift.util.{CurrentContext, Globals, ModelAccess, NotAllowedModel, RdfContext}
 import net.enilink.platform.security.auth.{AccountHelper, EnilinkPrincipal}
 import net.liftweb.common.Box.option2Box
 import net.liftweb.common.{Box, Empty, Full, Logger}
@@ -12,7 +12,7 @@ import net.liftweb.http.ContentSourceRestriction.{All, Scheme, Self, UnsafeEval,
 import net.liftweb.http.LiftRulesMocker.toLiftRules
 import net.liftweb.http.auth.HttpBasicAuthentication
 import net.liftweb.http.js.jquery.JQueryArtifacts
-import net.liftweb.http.{ContentSecurityPolicy, ForbiddenResponse, Html5Properties, LiftRules, LiftSession, NoticeType, OnDiskFileParamHolder, Req, ResourceServer, S, SecurityRules}
+import net.liftweb.http.{ContentSecurityPolicy, Html5Properties, LiftRules, LiftSession, NoticeType, OnDiskFileParamHolder, Req, ResourceServer, S, SecurityRules}
 import net.liftweb.util.Helpers.intToTimeSpanBuilder
 import net.liftweb.util.Vendor.{funcToVendor, valToVendor}
 import net.liftweb.util._
@@ -156,7 +156,7 @@ class LiftModule extends Logger {
 
     // dispatch function for checking access to context model
     LiftRules.dispatch.append {
-      case NotAllowedModel(m) => () => Full(ForbiddenResponse("You don't have permissions to access " + m.getURI + "."))
+      case req@NotAllowedModel(m) => () => Full(ModelAccess.response(ModelAccess.denial(req), m.getURI))
     }
 
     if (Props.productionMode) {

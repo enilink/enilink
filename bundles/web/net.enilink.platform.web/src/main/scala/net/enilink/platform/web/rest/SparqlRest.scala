@@ -5,7 +5,7 @@ import net.enilink.komma.model.{IModelSet, ModelUtil}
 import net.enilink.komma.rdf4j.RDF4JValueConverter
 import net.enilink.platform.core.security.AccessDeniedException
 import net.enilink.platform.lift.rest.CorsHelper
-import net.enilink.platform.lift.util.{Globals, NotAllowedModel}
+import net.enilink.platform.lift.util.{Globals, ModelAccess, NotAllowedModel}
 import net.liftweb.common.{Box, Full, Loggable}
 import net.liftweb.http.rest.RestHelper
 import net.liftweb.http.{ContentType, InMemoryResponse, LiftResponse, OutputStreamResponse, Req, S}
@@ -62,9 +62,8 @@ class SparqlRest extends RestHelper with CorsHelper with Loggable {
    * Handle SPARQL queries against a model.
    */
   def queryModel(queryStr: String, modelUri: URI, req: Req): Box[LiftResponse] = {
-    getModel(modelUri).dmap(Full(plainTextResponse(404, "MODEL_NOT_FOUND: No model found for the given identifier.")): Box[LiftResponse]) {
-      case model@NotAllowedModel(_) =>
-        Full(plainTextResponse(403, "FORBIDDEN: You don't have permissions to access " + model.getURI + "."))
+    getModel(modelUri).dmap(Full(accessResponse(ModelAccess.missing(req, Globals.contextModelSet.vend.toOption), modelUri)): Box[LiftResponse]) {
+      case model@NotAllowedModel(_) => Full(accessResponse(ModelAccess.denial(req), model.getURI))
       case model =>
         try {
           val em = model.getManager
@@ -209,9 +208,8 @@ class SparqlRest extends RestHelper with CorsHelper with Loggable {
    * Handle SPARQL updates against a model.
    */
   def updateModel(queryStr: String, modelUri: URI, req: Req): Box[LiftResponse] = {
-    getModel(modelUri).dmap(Full(plainTextResponse(404, "MODEL_NOT_FOUND: No model found for the given identifier.")): Box[LiftResponse]) {
-      case model@NotAllowedModel(_) =>
-        Full(plainTextResponse(403, "FORBIDDEN: You don't have permissions to access " + model.getURI + "."))
+    getModel(modelUri).dmap(Full(accessResponse(ModelAccess.missing(req, Globals.contextModelSet.vend.toOption), modelUri)): Box[LiftResponse]) {
+      case model@NotAllowedModel(_) => Full(accessResponse(ModelAccess.denial(req), model.getURI))
       case model =>
         val em = model.getManager
         try {
@@ -256,8 +254,17 @@ class SparqlRest extends RestHelper with CorsHelper with Loggable {
     }
   }
 
-  private def plainTextResponse(status: Int, message: String): LiftResponse = {
-    InMemoryResponse(message.getBytes("UTF-8"), "Content-Type" -> "text/plain; charset=utf-8" :: responseHeaders, responseCookies, status)
+  /** Answers requests for missing or unreadable models in the error format of this service. */
+  private def accessResponse(denial: ModelAccess.Denial, modelUri: URI): LiftResponse = denial match {
+    case ModelAccess.Denial.Unauthorized =>
+      plainTextResponse(401, "UNAUTHORIZED: Log in to access model " + modelUri + ".", List(ModelAccess.AuthenticateChallenge))
+    case ModelAccess.Denial.NotFound => plainTextResponse(404, "MODEL_NOT_FOUND: No model found for the given identifier.")
+    case ModelAccess.Denial.Forbidden => plainTextResponse(403, "FORBIDDEN: You don't have permissions to access " + modelUri + ".")
+    case other => ModelAccess.response(other, modelUri, responseHeaders)
+  }
+
+  private def plainTextResponse(status: Int, message: String, headers: List[(String, String)] = Nil): LiftResponse = {
+    InMemoryResponse(message.getBytes("UTF-8"), "Content-Type" -> "text/plain; charset=utf-8" :: headers ::: responseHeaders, responseCookies, status)
   }
 
   private def withModelUri(f: URI => Box[LiftResponse]): Box[LiftResponse] = {
