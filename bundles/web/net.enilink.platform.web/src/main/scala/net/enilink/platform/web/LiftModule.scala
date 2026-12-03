@@ -2,10 +2,8 @@ package net.enilink.platform.web
 
 import net.enilink.platform.lift.sitemap.{AddAppMenusAfter, HideIfInactive, KeepQueryParameters, Menus}
 import net.enilink.platform.web.rest.{ModelsRest, SparqlRest}
-import net.liftweb.common.Full
 import net.liftweb.http.LiftRulesMocker.toLiftRules
-import net.liftweb.http.{LiftRules, ParsePath, Req, RewriteRequest, RewriteResponse, S}
-import net.liftweb.http.auth.{AuthRole, HttpBasicAuthentication, userRoles}
+import net.liftweb.http.{LiftRules, ParsePath, RewriteRequest, RewriteResponse, S}
 import net.liftweb.sitemap.Loc.{Hidden, Link}
 import net.liftweb.sitemap.Loc.LinkText.strToLinkText
 import net.liftweb.sitemap.LocPath.stringToLocPath
@@ -32,16 +30,6 @@ class LiftModule {
   }
 
   def boot() : Unit = {
-    LiftRules.httpAuthProtectedResource.prepend {
-      case Req("services" :: _, _, _) => Full(AuthRole("rest"))
-    }
-
-    LiftRules.authentication = HttpBasicAuthentication("enilink") {
-      case ("rest", "client", req) =>
-        userRoles(AuthRole("rest"))
-        true
-    }
-
     val sparqlRest = new SparqlRest
     // add models REST service
     LiftRules.dispatch.append(new ModelsRest(Some(sparqlRest)))
