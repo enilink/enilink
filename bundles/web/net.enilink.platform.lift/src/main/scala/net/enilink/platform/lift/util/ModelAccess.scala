@@ -12,8 +12,7 @@ import net.liftweb.util.Helpers.urlEncode
  *
  *  - Anonymous users are asked to log in: page requests are redirected to the login page, other requests get
  *    `401 Unauthorized` with a challenge for the HTTP Basic authentication of the lift module.
- *  - Logged-in users get `404 Not Found` for API requests, so that the existence of models isn't revealed, and
- *    `403 Forbidden` for page requests, which tells someone following a link that they lack permissions.
+ *  - Logged-in users get `404 Not Found`, so that the existence of models isn't revealed.
  *
  * For anonymous users, missing models in a secure model set are answered like unreadable ones. Otherwise the
  * response would reveal which models exist.
@@ -26,8 +25,6 @@ object ModelAccess {
     case Unauthorized
     /** `404 Not Found`, the model is treated as missing. */
     case NotFound
-    /** `403 Forbidden`. */
-    case Forbidden
   }
 
   /** Challenge for the HTTP Basic authentication supported by the lift module. */
@@ -45,8 +42,7 @@ object ModelAccess {
     if (isAnonymous) {
       if (prefersHtml(req) && req.get_?) Denial.LoginRedirect(req.hostAndPath + req.uri + req.request.queryString.map("?" + _).openOr(""))
       else Denial.Unauthorized
-    } else if (prefersHtml(req)) Denial.Forbidden
-    else Denial.NotFound
+    } else Denial.NotFound
 
   /**
    * How to answer a request for a model that doesn't exist. Anonymous users of a secure model set get the same
@@ -75,7 +71,6 @@ object ModelAccess {
       case Denial.LoginRedirect(returnTo) => RedirectResponse(loginUrl(returnTo))
       case Denial.Unauthorized => text(401, s"Log in to access model $model.", List(AuthenticateChallenge))
       case Denial.NotFound => text(404, s"Model $model not found.")
-      case Denial.Forbidden => text(403, s"You don't have permissions to access $model.")
     }
   }
 }
