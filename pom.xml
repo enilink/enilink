@@ -30,8 +30,8 @@
 		<slf4j.version>2.0.18</slf4j.version>
 
 		<bnd.version>7.3.0</bnd.version>
-		<karaf.version>4.5.0-SNAPSHOT</karaf.version>
-		<karaf.tooling.version>4.5.0-SNAPSHOT</karaf.tooling.version>
+		<karaf.version>4.5.0</karaf.version>
+		<karaf.tooling.version>4.5.0</karaf.tooling.version>
 
 		<enilink.scm.connection>scm:git:git://github.com:enilink/enilink.git</enilink.scm.connection>
 		<enilink.scm.developerConnection>scm:git:git@github.com:enilink/enilink.git</enilink.scm.developerConnection>
@@ -483,19 +483,6 @@
 		</resources>
 	</build>
 
-	<pluginRepositories>
-		<pluginRepository>
-			<releases>
-				<enabled>false</enabled>
-			</releases>
-			<snapshots>
-				<enabled>true</enabled>
-			</snapshots>
-			<id>apache-snapshots</id>
-			<url>https://repository.apache.org/snapshots/</url>
-		</pluginRepository>
-	</pluginRepositories>
-
 	<repositories>
 		<repository>
 			<releases>
@@ -506,16 +493,6 @@
 			</snapshots>
 			<id>central-snapshots</id>
 			<url>https://central.sonatype.com/repository/maven-snapshots/</url>
-		</repository>
-		<repository>
-			<releases>
-				<enabled>false</enabled>
-			</releases>
-			<snapshots>
-				<enabled>true</enabled>
-			</snapshots>
-			<id>apache-snapshots</id>
-			<url>https://repository.apache.org/snapshots/</url>
 		</repository>
 	</repositories>
 
