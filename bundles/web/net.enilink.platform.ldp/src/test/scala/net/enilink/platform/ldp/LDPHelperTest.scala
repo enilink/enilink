@@ -188,6 +188,8 @@ class LDPHelperTest {
     val download = get(requestUrl)
     assertEquals(200, download.map(_.code).getOrElse(-1), download.toString)
     assertEquals("posted content", body(download))
+    // the resource is contained in the container it was posted to
+    assertTrue(body(get("http://foo.com/rdf/")).contains(s"<$location>"), body(get("http://foo.com/rdf/")))
   }
 
   @Test
@@ -201,5 +203,49 @@ class LDPHelperTest {
     val key = Globals.fileStore.vend.store("new content".getBytes(StandardCharsets.UTF_8))
     assertTrue(attachedKeys(containerUri).contains(key))
     assertEquals("new content", body(get(requestUrl)))
+  }
+
+  def postBinary(data: String, name: String): String = {
+    val resp = send("POST", "http://foo.com/rdf/", data, Map("Slug" -> List(name)))
+    assertEquals(201, resp.map(_.code).getOrElse(-1), resp.toString)
+    header(resp, "Location").head.replace(containerUri.toString, "http://foo.com/rdf/")
+  }
+
+  def delete(url: String): Box[BasicResponse] = {
+    val req = Req(new HTTPRequestServlet(new MockHttpServletRequest(url) {
+      method = "DELETE"
+    }, null), Nil, System.nanoTime)
+    val uow = modelSet.getUnitOfWork
+    try {
+      uow.begin()
+      CurrentReq.doWith(req)(TestLdp(req)().map(_.toResponse))
+    } finally {
+      uow.end()
+    }
+  }
+
+  @Test
+  def deletingBinaryResourceDetachesItsContent(): Unit = {
+    val url = postBinary("deleted with its resource", "deleted.txt")
+    val key = Globals.fileStore.vend.store("deleted with its resource".getBytes(StandardCharsets.UTF_8))
+    assertTrue(attachedKeys(containerUri).contains(key))
+    val resp = delete(url)
+    assertTrue(resp.map(_.code).exists(c => c >= 200 && c < 300), resp.toString)
+    assertFalse(attachedKeys(containerUri).contains(key))
+    // other models may still refer to the content
+    assertTrue(Globals.fileStore.vend.exists(key))
+  }
+
+  @Test
+  def deletingBinaryResourceKeepsContentReferredToOtherwise(): Unit = {
+    val first = postBinary("shared by two resources", "first.txt")
+    val second = postBinary("shared by two resources", "second.txt")
+    val key = Globals.fileStore.vend.store("shared by two resources".getBytes(StandardCharsets.UTF_8))
+    val resp = delete(first)
+    assertTrue(resp.map(_.code).exists(c => c >= 200 && c < 300), resp.toString)
+    assertTrue(attachedKeys(containerUri).contains(key))
+    assertEquals("shared by two resources", body(get(second)))
+    delete(second)
+    assertFalse(attachedKeys(containerUri).contains(key))
   }
 }
