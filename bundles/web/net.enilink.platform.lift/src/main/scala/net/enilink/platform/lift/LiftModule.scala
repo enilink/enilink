@@ -3,7 +3,6 @@ package net.enilink.platform.lift
 import net.enilink.komma.core.{BlankNode, IUnitOfWork, URIs}
 import net.enilink.platform.core.security.SecurityUtil
 import net.enilink.platform.lift.html.Html5ParserWithRDFaPrefixes
-import net.enilink.platform.lift.rest.FileService
 import net.enilink.platform.lift.util.{CurrentContext, Globals, ModelAccess, NotAllowedModel, RdfContext}
 import net.enilink.platform.security.auth.{AccountHelper, EnilinkPrincipal}
 import net.liftweb.common.Box.option2Box
@@ -135,8 +134,7 @@ class LiftModule extends Logger {
 
     // save uploaded files to disk
     LiftRules.handleMimeFile = OnDiskFileParamHolder.apply
-    // register REST service for file management
-    LiftRules.dispatch.append(FileService)
+    // files are served per model by net.enilink.platform.ldp.FilesLdpService
 
     // modify cache control for the FileService
     val defaultHeaders = LiftRules.defaultHeaders

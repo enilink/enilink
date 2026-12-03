@@ -6,7 +6,6 @@ import net.enilink.platform.lift.util.Globals
 import net.liftweb.common.{Box, Failure, Full, Loggable}
 import net.liftweb.http._
 import net.liftweb.http.provider.HTTPCookie
-import net.liftweb.http.rest.RestHelper
 import net.liftweb.util.LiftFlowOfControlException
 import org.json4s._
 
@@ -14,19 +13,19 @@ import java.io.{ByteArrayInputStream, FilterInputStream, InputStream}
 import java.net.{URLDecoder, URLEncoder}
 import java.nio.charset.StandardCharsets
 import java.nio.file.NoSuchFileException
-import java.util.{Base64, HexFormat, Properties}
+import java.util.{Base64, HexFormat}
 import scala.util.Using
 import scala.util.control.NonFatal
 
 /**
- * HTTP interface of the content-addressed [[FileStore]].
+ * HTTP building blocks for the content-addressed [[FileStore]]: downloads with
+ * ETag/If-None-Match and Range/If-Range, uploads of raw bodies (verified with
+ * `Content-Digest` or a client-computed key) and multipart parts, and RFC 9457
+ * problem responses.
  *
- * {{{
- * GET  /files/{key}   download (supports ETag/If-None-Match, Range/If-Range)
- * HEAD /files/{key}   check existence and get metadata
- * PUT  /files/{key}   upload raw body whose SHA-256 the client computed itself
- * POST /files         upload multipart/form-data parts or a raw body
- * }}}
+ * This object registers no routes itself. Files are served per model by
+ * `net.enilink.platform.ldp.FilesLdpService` under `/files?model=...`, which
+ * checks the model's ACLs before using these helpers.
  *
  * Keys look like `sha256-<64 lowercase hex chars>`. Legacy `sha1-` keys can
  * still be downloaded.
@@ -37,19 +36,16 @@ import scala.util.control.NonFatal
  *  - `net.enilink.filestore.allowAnonymousUpload`: `true` to allow uploads
  *    without login (default: `false`)
  */
-object FileService extends RestHelper with CorsHelper with Loggable {
+object FileService extends CorsHelper with Loggable {
   /**
    * Blobs may be fetched from other origins but cookies are never sent along
    * (`*` together with credentials is rejected by browsers anyway).
    */
   override val CORS_HEADERS: List[(String, String)] = List(
     "Access-Control-Allow-Origin" -> "*",
-    "Access-Control-Allow-Methods" -> "GET, HEAD, POST, PUT, OPTIONS",
-    "Access-Control-Allow-Headers" -> "Content-Type, Content-Digest, Slug, Range, If-Range, If-None-Match",
-    "Access-Control-Expose-Headers" -> "ETag, Location, Content-Range, Content-Disposition, Repr-Digest, Accept-Ranges")
-
-  /** Content is immutable for a given key, so it can be cached forever. */
-  val ImmutableCacheControl = "private, max-age=31536000, immutable"
+    "Access-Control-Allow-Methods" -> "GET, HEAD, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers" -> "Accept, Content-Type, Content-Digest, Slug, Prefer, Range, If-Range, If-None-Match",
+    "Access-Control-Expose-Headers" -> "ETag, Link, WWW-Authenticate, Location, Allow, Accept-Post, Content-Range, Content-Disposition, Repr-Digest, Accept-Ranges")
 
   /** Media types that are displayed inline by default, everything else is served as attachment. */
   val InlineTypes: Set[String] = Set(
@@ -75,52 +71,52 @@ object FileService extends RestHelper with CorsHelper with Loggable {
     }, size: Long, headers: List[(String, String)], cookies: List[HTTPCookie], code: Int) {
   }
 
-  /**
-   * Extractor for an HTTP HEAD request.
-   */
-  protected object Head {
-    def unapply(r: Req): Option[(List[String], Req)] = if (r.requestType.head_?) Some(r.path.partPath -> r) else None
-  }
-
-  serve("files" :: Nil prefix {
-    case Nil Options _ => OkResponse()
-    case _ :: Nil Options _ => OkResponse()
-    case Nil Post req => requireUploadPermission(saveAndRespond(req))
-    case key :: Nil Put req => requireUploadPermission(putFile(key, req))
-    case key :: Nil Get req => serveFile(key, req)
-    case Head(key :: Nil, req) => serveFile(key, req, head = true)
-  })
 
   /** Description of a stored upload. */
   case class Upload(key: String, size: Long, contentType: String, fileName: String) {
-    def toJson: JValue = JObject(List[JField](
+    def toJson(url: String): JValue = JObject(List[JField](
       "id" -> JString(key),
       "type" -> JString(contentType),
       "size" -> JInt(BigInt(size)),
       "name" -> JString(fileName),
-      "url" -> JString(fileUrl(key))) ++
+      "url" -> JString(url)) ++
       Option(FileStore.httpDigestOf(key)).map(d => JField("digest", JString(d))).toList)
   }
 
-  def fileUrl(key: String): String = S.contextPath + "/files/" + key
+  /** Media type and file name under which a blob is served. */
+  case class FileMeta(contentType: String, fileName: String)
+
+  /**
+   * Content is immutable for a given key, but access to it may be revoked.
+   * Caches have to revalidate, which is cheap thanks to the ETag.
+   */
+  val RevalidateCacheControl = "private, no-cache"
 
   // ---------------------------------------------------------------- download
 
-  def serveFile(key: String, req: Req, head: Boolean = false): LiftResponse = handleErrors {
+  /**
+   * Sends the content of a blob. Callers are responsible for access control.
+   *
+   * @param meta media type and file name, e.g. as recorded by the model that references the blob
+   * @param cacheControl the Cache-Control header value
+   * @param extraHeaders additional headers, e.g. Link headers
+   */
+  def serveFile(key: String, req: Req, head: Boolean, meta: FileMeta,
+                cacheControl: String = RevalidateCacheControl,
+                extraHeaders: List[(String, String)] = Nil): LiftResponse = handleErrors {
     if (!FileStore.isValidKey(key)) notFound(key)
     else {
       val fileStore = Globals.fileStore.vend
       val size = fileStore.size(key) // throws NoSuchFileException
-      val props = fileStore.getProperties(key)
       val etag = "\"" + key + "\""
-      val cacheHeaders = List("ETag" -> etag, "Cache-Control" -> ImmutableCacheControl)
+      val cacheHeaders = List("ETag" -> etag, "Cache-Control" -> cacheControl) ::: extraHeaders
 
       if (req.header("If-None-Match").exists(matchesETag(_, etag))) {
         InMemoryResponse(Array(), cacheHeaders ::: responseHeaders, responseCookies, 304)
       } else {
-        val contentType = safeContentType(props.getProperty("contentType"))
+        val contentType = safeContentType(meta.contentType)
         val fileName = req.param("name").toOption.flatMap(cleanFileName)
-          .orElse(Option(props.getProperty("fileName")).flatMap(cleanFileName))
+          .orElse(Option(meta.fileName).flatMap(cleanFileName))
           .getOrElse(key)
         val disposition = if (req.param("download").isEmpty && InlineTypes.contains(baseType(contentType))) "inline" else "attachment"
         val headers = cacheHeaders ::: List(
@@ -164,9 +160,9 @@ object FileService extends RestHelper with CorsHelper with Loggable {
    * The raw body is described by the `Content-Type` and `Slug` headers and may
    * be verified with a `Content-Digest` header (RFC 9530).
    *
-   * Responds with `201 Created` and a JSON array describing the stored files.
+   * @throws ProblemException if the request contains no file
    */
-  def saveAndRespond(req: Req): LiftResponse = handleErrors {
+  def storeUploads(req: Req): List[Upload] = {
     val fileStore = Globals.fileStore.vend
     val uploads: Box[List[Upload]] = if (req.uploadedFiles.nonEmpty) {
       // browsers send an empty part for file inputs without a selection
@@ -178,54 +174,44 @@ object FileService extends RestHelper with CorsHelper with Loggable {
       val expectedKey = expectedKeyFromDigest(req.header("Content-Digest"))
       withBody(req) { in =>
         val key = fileStore.store(in, expectedKey.orNull, maxUploadSize)
-        List(describe(fileStore, key, contentType, fileName))
+        List(Upload(key, fileStore.size(key), contentType, fileName))
       }
     }
     uploads match {
-      case Full(list) if list.nonEmpty =>
-        val location = list match {
-          case single :: Nil => List("Location" -> fileUrl(single.key))
-          case _ => Nil
-        }
-        JsonResponse(JArray(list.map(_.toJson)), location ::: responseHeaders, responseCookies, 201)
-      case Failure(msg, _, _) => problem(400, "Invalid request", msg)
-      case _ => problem(400, "No content", "The request contains no file.")
+      case Full(list) if list.nonEmpty => list
+      case Failure(msg, _, _) => throw new ProblemException(400, "Invalid request", msg)
+      case _ => throw new ProblemException(400, "No content", "The request contains no file.")
     }
   }
 
   /**
    * Stores the raw request body under the key the client computed. The content
-   * is verified before it becomes visible. If the key already exists, the body
-   * is not read.
+   * is verified before it becomes visible. The body is read and verified even if
+   * the key already exists, so that a client can't claim content it doesn't have.
    *
-   * Responds with `201 Created` for new content and `200 OK` if the content
-   * already existed.
+   * @return the upload and whether the content existed before
+   * @throws ProblemException if the key or the request is invalid
    */
-  def putFile(key: String, req: Req): LiftResponse = handleErrors {
+  def putBody(key: String, req: Req): (Upload, Boolean) = {
     val fileStore = Globals.fileStore.vend
     if (!FileStore.isValidKey(key)) {
-      problem(400, "Invalid key", s"Keys must look like ${fileStore.getAlgorithm.prefix}-<hex digest>.")
+      throw new ProblemException(400, "Invalid key", s"Keys must look like ${fileStore.getAlgorithm.prefix}-<hex digest>.")
     } else if (FileStore.algorithmOf(key) != fileStore.getAlgorithm) {
-      problem(400, "Unsupported algorithm", s"New content must be addressed with ${fileStore.getAlgorithm.prefix} keys.")
+      throw new ProblemException(400, "Unsupported algorithm", s"New content must be addressed with ${fileStore.getAlgorithm.prefix} keys.")
     } else if (req.uploadedFiles.nonEmpty || req.contentType.exists(_.toLowerCase.startsWith("application/x-www-form-urlencoded"))) {
-      problem(415, "Unsupported content", "Send the file as raw request body.")
-    } else {
-      val contentType = req.contentType.openOr("application/octet-stream")
-      val fileName = req.header("Slug").toOption.flatMap(s => cleanFileName(decodeSlug(s))).getOrElse(key)
-      val existed = fileStore.exists(key)
-      val stored: Box[Unit] = if (existed) Full(())
-      else withBody(req) { in =>
-        fileStore.store(in, key, maxUploadSize)
-        ()
-      }
-      stored match {
-        case Full(_) =>
-          val upload = describe(fileStore, key, contentType, fileName)
-          JsonResponse(upload.toJson, ("Location" -> fileUrl(key)) :: responseHeaders, responseCookies,
-            if (existed) 200 else 201)
-        case Failure(msg, _, _) => problem(400, "Invalid request", msg)
-        case _ => problem(400, "No content", "The request has no body.")
-      }
+      throw new ProblemException(415, "Unsupported content", "Send the file as raw request body.")
+    }
+    val contentType = req.contentType.openOr("application/octet-stream")
+    val fileName = req.header("Slug").toOption.flatMap(s => cleanFileName(decodeSlug(s))).getOrElse(key)
+    val existed = fileStore.exists(key)
+    val stored: Box[Unit] = withBody(req) { in =>
+      fileStore.store(in, key, maxUploadSize)
+      ()
+    }
+    stored match {
+      case Full(_) => (Upload(key, fileStore.size(key), contentType, fileName), existed)
+      case Failure(msg, _, _) => throw new ProblemException(400, "Invalid request", msg)
+      case _ => throw new ProblemException(400, "No content", "The request has no body.")
     }
   }
 
@@ -238,37 +224,38 @@ object FileService extends RestHelper with CorsHelper with Loggable {
       case onDisk: OnDiskFileParamHolder => fileStore.store(onDisk.localPath, true)
       case other => Using.resource(other.fileStream)(in => fileStore.store(in, null, maxUploadSize))
     }
-    describe(fileStore, key, fp.mimeType, cleanFileName(fp.fileName).getOrElse("unknown"))
-  }
-
-  /**
-   * Records default metadata for a blob and returns a description of the upload.
-   * Existing metadata is kept since identical content may have been uploaded before.
-   */
-  protected def describe(fileStore: FileStore, key: String, contentType: String, fileName: String): Upload = {
-    val props = new Properties
-    props.setProperty("contentType", Option(contentType).getOrElse("application/octet-stream"))
-    props.setProperty("fileName", fileName)
-    fileStore.setProperties(key, props)
-    Upload(key, fileStore.size(key), props.getProperty("contentType"), fileName)
+    Upload(key, fileStore.size(key), Option(fp.mimeType).getOrElse("application/octet-stream"),
+      cleanFileName(fp.fileName).getOrElse("unknown"))
   }
 
   /** Runs `f` with the request body, preferring the unbuffered stream. */
-  protected def withBody[A](req: Req)(f: InputStream => A): Box[A] =
+  def withBody[A](req: Req)(f: InputStream => A): Box[A] =
     req.rawInputStream match {
       case Full(in) => Full(Using.resource(in)(f))
       case _ => req.body.map(data => f(new ByteArrayInputStream(data)))
     }
 
-  protected def requireUploadPermission(f: => LiftResponse): LiftResponse =
-    if (!anonymousUploadsAllowed && Globals.contextUser.vend == Globals.UNKNOWN_USER)
-      problem(401, "Authentication required", "You need to be logged in to upload files.")
+  def requireUploadPermission(f: => LiftResponse): LiftResponse =
+    if (!anonymousUploadsAllowed && isAnonymous) unauthorized("You need to be logged in to upload files.")
     else f
+
+  /** Tests if the current request has no authenticated user. */
+  def isAnonymous: Boolean = Globals.contextUser.vend == Globals.UNKNOWN_USER
+
+  /** Challenge for the HTTP Basic authentication supported by the lift module. */
+  val AuthenticateChallenge: (String, String) = "WWW-Authenticate" -> "Basic realm=\"enilink\""
+
+  /** A `401 Unauthorized` problem response with an authentication challenge. */
+  def unauthorized(detail: String): LiftResponse = problem(401, "Authentication required", detail) match {
+    case r: InMemoryResponse => r.copy(headers = AuthenticateChallenge :: r.headers)
+    case other => other
+  }
 
   // ------------------------------------------------------------------ errors
 
-  protected def handleErrors(f: => LiftResponse): LiftResponse = try f catch {
+  def handleErrors(f: => LiftResponse): LiftResponse = try f catch {
     case e: LiftFlowOfControlException => throw e
+    case e: ProblemException => problem(e.status, e.title, e.getMessage)
     case e: DigestMismatchException => problem(422, "Digest mismatch", e.getMessage)
     case e: SizeLimitExceededException =>
       problem(413, "Content too large", s"Files may not be larger than ${e.getMaxSize} bytes.")
@@ -279,7 +266,7 @@ object FileService extends RestHelper with CorsHelper with Loggable {
       problem(500, "Internal error", "The file could not be processed.")
   }
 
-  protected def notFound(key: String): LiftResponse = problem(404, "Not found", "File does not exist.")
+  def notFound(key: String): LiftResponse = problem(404, "Not found", "File does not exist.")
 
   /** An RFC 9457 problem details response. */
   def problem(status: Int, title: String, detail: String): LiftResponse = {
@@ -295,7 +282,7 @@ object FileService extends RestHelper with CorsHelper with Loggable {
   // ----------------------------------------------------------------- helpers
 
   /** Tests an If-None-Match header against a strong ETag (weak comparison). */
-  private[rest] def matchesETag(header: String, etag: String): Boolean =
+  private[platform] def matchesETag(header: String, etag: String): Boolean =
     header.split(",").iterator.map(_.trim.stripPrefix("W/")).exists(t => t == "*" || t == etag)
 
   /**
@@ -303,7 +290,7 @@ object FileService extends RestHelper with CorsHelper with Loggable {
    * should be ignored, `Some(Left(()))` if it is unsatisfiable or else the
    * inclusive start and end offsets.
    */
-  private[rest] def parseRange(header: String, size: Long): Option[Either[Unit, (Long, Long)]] = {
+  private[platform] def parseRange(header: String, size: Long): Option[Either[Unit, (Long, Long)]] = {
     val spec = header.trim
     if (!spec.toLowerCase.startsWith("bytes=")) None
     else {
@@ -337,28 +324,28 @@ object FileService extends RestHelper with CorsHelper with Loggable {
   private val MediaTypePattern = "^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+(\\s*;[^\\r\\n]*)?$".r
 
   /** Returns the media type if it is well-formed or else `application/octet-stream`. */
-  private[rest] def safeContentType(contentType: String): String = Option(contentType).map(_.trim) match {
+  private[platform] def safeContentType(contentType: String): String = Option(contentType).map(_.trim) match {
     case Some(t) if MediaTypePattern.matches(t) => t
     case _ => "application/octet-stream"
   }
 
-  private[rest] def baseType(contentType: String): String = contentType.split(";")(0).trim.toLowerCase
+  private[platform] def baseType(contentType: String): String = contentType.split(";")(0).trim.toLowerCase
 
   /** Reduces a client supplied name to a plain file name without path or control characters. */
-  private[rest] def cleanFileName(name: String): Option[String] = Option(name)
+  private[platform] def cleanFileName(name: String): Option[String] = Option(name)
     .map(n => n.substring(math.max(n.lastIndexOf('/'), n.lastIndexOf('\\')) + 1))
     .map(_.filterNot(c => Character.isISOControl(c)).trim.take(255))
     .filter(n => n.nonEmpty && n != "." && n != "..")
 
   /** Slug headers are percent-encoded UTF-8 (RFC 5023). */
-  private[rest] def decodeSlug(slug: String): String =
+  private[platform] def decodeSlug(slug: String): String =
     try URLDecoder.decode(slug.replace("+", "%2B"), StandardCharsets.UTF_8)
     catch {
       case _: IllegalArgumentException => slug
     }
 
   /** Builds a Content-Disposition value with an ASCII fallback and an RFC 8187 encoded name. */
-  private[rest] def contentDisposition(disposition: String, fileName: String): String = {
+  private[platform] def contentDisposition(disposition: String, fileName: String): String = {
     val fallback = fileName.map(c => if (c >= 0x20 && c < 0x7f && c != '"' && c != '\\' && c != '%') c else '_')
     val encoded = URLEncoder.encode(fileName, StandardCharsets.UTF_8).replace("+", "%20").replace("*", "%2A")
     s"""$disposition; filename="$fallback"; filename*=UTF-8''$encoded"""
@@ -368,7 +355,7 @@ object FileService extends RestHelper with CorsHelper with Loggable {
    * Maps a `sha-256` entry of a `Content-Digest` header to the expected key.
    * Other algorithms are ignored.
    */
-  private[rest] def expectedKeyFromDigest(header: Box[String]): Option[String] = header.toOption.flatMap { h =>
+  private[platform] def expectedKeyFromDigest(header: Box[String]): Option[String] = header.toOption.flatMap { h =>
     h.split(",").iterator.map(_.trim).collectFirst {
       case entry if entry.toLowerCase.startsWith("sha-256=") =>
         val value = entry.substring("sha-256=".length).trim.stripPrefix(":").stripSuffix(":")
@@ -382,6 +369,9 @@ object FileService extends RestHelper with CorsHelper with Loggable {
 
   /** Signals a client error whose message can be shown to the client. */
   class InvalidRequestException(message: String) extends RuntimeException(message)
+
+  /** Aborts a request with the given problem response (see [[handleErrors]]). */
+  class ProblemException(val status: Int, val title: String, detail: String) extends RuntimeException(detail)
 
   /** Limits the number of bytes that can be read from a stream. */
   private class BoundedInputStream(source: InputStream, limit: Long) extends FilterInputStream(source) {
