@@ -10,6 +10,7 @@ import net.enilink.komma.core._
 import net.enilink.komma.model.{IModel, ModelUtil}
 import net.enilink.platform.ldp.config._
 import net.enilink.platform.ldp.impl.OperationResponse
+import net.enilink.platform.lift.rest.FileService
 import net.enilink.platform.lift.util.Globals
 import net.enilink.platform.web.rest.ModelsRest
 import net.enilink.vocab.rdf.RDF
@@ -319,6 +320,14 @@ class LDPHelper extends RestHelper {
     }
   }
 
+  /**
+   * Turns a name into a URI segment: accents are removed and all other characters except `A-Z a-z 0-9 - _ .`
+   * are replaced with `-`.
+   */
+  protected def uriSegment(name: String): String =
+    java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFD).replaceAll("\\p{M}", "")
+      .replaceAll("[^A-Za-z0-9-_.]", "-")
+
   // POST
   protected def createContent(refs: List[String], req: Req, uri: URI, config: BasicContainerHandler, fromPut: Boolean): Box[Convertible] = {
     val defaultName = if (fromPut) {
@@ -328,7 +337,13 @@ class LDPHelper extends RestHelper {
     }
     reqNr += 1
 
-    def requestedSlug = (req.header(SLUG).openOr(defaultName).replaceAll("[^A-Za-z0-9-_.]", "-"), reqNr)
+    // Slug headers are percent-encoded UTF-8 (RFC 5023)
+    val slug = req.header(SLUG).toOption.map(FileService.decodeSlug)
+
+    def requestedSlug = (uriSegment(slug.getOrElse(defaultName)), reqNr)
+
+    // the readable name of a binary resource, the URI only keeps the ASCII letters of it
+    def requestedFileName = slug.flatMap(FileService.cleanFileName).getOrElse(requestedSlug._1)
 
     // the container that the new Resource will be added to it
     def requestedUri = if (fromPut) {
@@ -340,7 +355,7 @@ class LDPHelper extends RestHelper {
     def createNoneRdfResource(binaryBody: Array[Byte], container: URI, resourceUri: URI, model: IModel, conf: RdfResourceHandler): Boolean = {
       Globals.fileStore.make.map { fs =>
         val mimeType = req.contentType.openOr("application/octet-stream")
-        val fileName = requestedSlug._1
+        val fileName = requestedFileName
         val fsKey = fs.store(binaryBody)
         val resourceModel = if (conf.isSeparateModel) {
           val m = model.getModelSet.createModel(resourceUri)
@@ -693,6 +708,23 @@ class LDPHelper extends RestHelper {
       case None => None
     }
 
+    /** The file name of a non-RDF resource as recorded by the resource itself. */
+    def fileName: Option[String] = stmts.find(_.getPredicate == DCTERMS.DCTERMS_PROPERTY_TITLE).map(_.getObject)
+      .collect {
+        case s: String => s
+        case l: ILiteral => l.getLabel
+      }.flatMap(FileService.cleanFileName)
+
+    /**
+     * Headers for the content of a non-RDF resource, like for files: only safe media types are shown inline,
+     * everything else is downloaded under the resource's file name.
+     */
+    def binaryHeaders(contentType: String): List[(String, String)] = {
+      val disposition = if (FileService.InlineTypes.contains(FileService.baseType(contentType))) "inline" else "attachment"
+      fileName.orElse(fileKey).map(name => "Content-Disposition" -> FileService.contentDisposition(disposition, name)).toList :::
+        List("X-Content-Type-Options" -> "nosniff", "Content-Security-Policy" -> FileService.ContentSecurityPolicy)
+    }
+
     /** The media type of a non-RDF resource as recorded by the resource itself. */
     def mediaType: Option[String] = stmts.find(stmt => stmt.getPredicate == DCTERMS.DCTERMS_PROPERTY_FORMAT)
       .map(_.getObject).collect {
@@ -740,7 +772,8 @@ class LDPHelper extends RestHelper {
         Globals.fileStore.make.map { fs =>
           Using.resource(fs.openStream(fileKey.get))(_.transferTo(output))
         }
-        Full((output.size, output, mimeType, linkHeaders))
+        val contentType = FileService.safeContentType(mimeType)
+        Full((output.size, output, contentType, linkHeaders ::: binaryHeaders(contentType)))
       }
     }
 

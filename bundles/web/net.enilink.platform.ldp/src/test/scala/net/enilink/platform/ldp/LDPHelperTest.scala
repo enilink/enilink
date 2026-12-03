@@ -152,14 +152,15 @@ class LDPHelperTest {
     assertEquals(404, resp.map(_.code).getOrElse(-1), text)
   }
 
-  def send(httpMethod: String, url: String, data: String, hdrs: Map[String, List[String]] = Map.empty): Box[BasicResponse] = {
+  def send(httpMethod: String, url: String, data: String, hdrs: Map[String, List[String]] = Map.empty,
+           // text/plain would be parsed as N-Triples
+           ct: String = "application/octet-stream"): Box[BasicResponse] = {
     val bytes = data.getBytes(StandardCharsets.UTF_8)
     val req = Req(new HTTPRequestServlet(new MockHttpServletRequest(url) {
       method = httpMethod
       headers = hdrs
       this.body = bytes
-      // text/plain would be parsed as N-Triples
-      contentType = "application/octet-stream"
+      contentType = ct
     }, null), Nil, System.nanoTime)
     val uow = modelSet.getUnitOfWork
     try {
@@ -247,5 +248,38 @@ class LDPHelperTest {
     assertEquals("shared by two resources", body(get(second)))
     delete(second)
     assertFalse(attachedKeys(containerUri).contains(key))
+  }
+
+  @Test
+  def slugIsDecodedForTitleAndUri(): Unit = {
+    val resp = send("POST", "http://foo.com/rdf/", "slug content", Map("Slug" -> List("Bericht%20%C3%BCber%20Q3.pdf")))
+    assertEquals(201, resp.map(_.code).getOrElse(-1), resp.toString)
+    val location = header(resp, "Location").head
+    // the URI keeps the ASCII letters of the name
+    assertTrue(location.matches(".*/Bericht-uber-Q3\\.pdf-\\d+"), location)
+    val download = get(location.replace(containerUri.toString, "http://foo.com/rdf/"))
+    assertEquals("slug content", body(download))
+    // the download keeps the original name
+    val disposition = header(download, "Content-Disposition").mkString
+    assertTrue(disposition.startsWith("attachment;"), disposition)
+    assertTrue(disposition.contains("filename*=UTF-8''Bericht%20%C3%BCber%20Q3.pdf"), disposition)
+    assertEquals(List("application/octet-stream"), header(download, "Content-Type"))
+    assertEquals(List("nosniff"), header(download, "X-Content-Type-Options"))
+    assertTrue(header(download, "Content-Security-Policy").exists(_.startsWith("sandbox")))
+  }
+
+  @Test
+  def safeMediaTypesAreShownInline(): Unit = {
+    val resp = send("POST", "http://foo.com/rdf/", "not really a png", Map("Slug" -> List("image.png")), ct = "image/png")
+    assertEquals(201, resp.map(_.code).getOrElse(-1), resp.toString)
+    val download = get(header(resp, "Location").head.replace(containerUri.toString, "http://foo.com/rdf/"))
+    assertEquals(List("image/png"), header(download, "Content-Type"))
+    assertEquals(List("""inline; filename="image.png"; filename*=UTF-8''image.png"""), header(download, "Content-Disposition"))
+  }
+
+  @Test
+  def slugWithoutSpecialCharactersIsKept(): Unit = {
+    val resp = send("POST", "http://foo.com/rdf/", "plain slug", Map("Slug" -> List("plain_name-1.txt")))
+    assertTrue(header(resp, "Location").head.matches(".*/plain_name-1\\.txt-\\d+"), header(resp, "Location").toString)
   }
 }
