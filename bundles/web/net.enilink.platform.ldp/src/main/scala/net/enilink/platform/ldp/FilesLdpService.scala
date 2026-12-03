@@ -5,7 +5,8 @@ import net.enilink.komma.model.IModel
 import net.enilink.platform.core.blobs.FileStore
 import net.enilink.platform.lift.rest.FileService
 import net.enilink.platform.lift.rest.FileService.{FileMeta, ProblemException, Upload}
-import net.enilink.platform.lift.util.Globals
+import net.enilink.platform.lift.util.{Globals, ModelAccess}
+import net.enilink.platform.lift.util.ModelAccess.Denial
 import net.enilink.vocab.rdf.RDF
 import net.enilink.vocab.xmlschema.XMLSCHEMA
 import net.liftweb.common.{Box, Empty, Full, Loggable}
@@ -260,20 +261,24 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
       case Some(param) => tryo(URIs.createURI(param)).filter(!_.isRelative).toOption match {
         case None => FileService.problem(400, "Invalid model", s"Not an absolute IRI: $param")
         case Some(modelUri) =>
-          val model = Globals.contextModelSet.vend
-            .flatMap(ms => Box.legacyNullTest(tryo(ms.getModel(modelUri, false)).openOr(null)))
-            .filter(canRead)
-          model.toOption match {
-            case None if FileService.isAnonymous =>
-              FileService.unauthorized(s"Log in to access model $modelUri.")
-            case None => FileService.problem(404, "Not found", s"Model $modelUri not found.")
+          val modelSet = Globals.contextModelSet.vend.toOption
+          modelSet.flatMap(ms => Option(tryo(ms.getModel(modelUri, false)).openOr(null))) match {
+            case None => denied(ModelAccess.missing(req, modelSet), modelUri)
+            case Some(m) if !canRead(m) => denied(ModelAccess.denial(req), modelUri)
             case Some(m) if write && !canWrite(m) =>
-              if (FileService.isAnonymous) FileService.unauthorized(s"Log in to change model $modelUri.")
+              if (ModelAccess.isAnonymous) FileService.unauthorized(s"Log in to change model $modelUri.")
               else FileService.problem(403, "Forbidden", s"You may not change model $modelUri.")
             case Some(m) => f(m)
           }
       }
     }
+
+  /** Answers like the lift module does for unreadable models, but with problem details. */
+  protected def denied(denial: Denial, model: URI): LiftResponse = denial match {
+    case Denial.LoginRedirect(_) => ModelAccess.response(denial, model, FileService.responseHeaders)
+    case Denial.Unauthorized => FileService.unauthorized(s"Log in to access model $model.")
+    case Denial.NotFound => FileService.problem(404, "Not found", s"Model $model not found.")
+  }
 
   protected def blobUri(key: String): Box[URI] =
     if (FileStore.isValidKey(key)) tryo(URIs.createURI("blobs:" + key))

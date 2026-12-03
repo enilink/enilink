@@ -89,12 +89,13 @@ class SecureFilesLdpServiceTest {
   val baseUrl = "http://foo.com/files"
 
   /** Runs a request as the given user, like the lift module does for authenticated requests. */
-  def request(user: URI, httpMethod: String, url: String, data: String = null): Box[BasicResponse] = {
-    val params = List("model" -> modelUri.toString)
+  def request(user: URI, httpMethod: String, url: String, data: String = null, model: URI = modelUri,
+              accept: String = null): Box[BasicResponse] = {
+    val params = List("model" -> model.toString)
     val httpRequest = new MockHttpServletRequest(url) {
       method = httpMethod
       parameters = params
-      headers = Map("Slug" -> List("file.txt"))
+      headers = Map("Slug" -> List("file.txt")) ++ Option(accept).map("Accept" -> List(_))
       if (data != null) {
         body = data.getBytes(StandardCharsets.UTF_8)
         contentType = "text/plain"
@@ -165,6 +166,26 @@ class SecureFilesLdpServiceTest {
       assertEquals(List("Basic realm=\"enilink\""),
         resp.toList.flatMap(_.headers).collect { case ("WWW-Authenticate", v) => v })
     }
+  }
+
+  @Test
+  def missingModelsAreHiddenFromAnonymousUsers(): Unit = {
+    val missing = URIs.createURI("http://example.org/models/missing")
+    assertEquals(401, code(request(Globals.UNKNOWN_USER, "GET", baseUrl, model = missing)))
+    assertEquals(401, code(request(Globals.UNKNOWN_USER, "GET", baseUrl + "/sha256-" + "0" * 64, model = missing)))
+    assertEquals(404, code(request(carl, "GET", baseUrl, model = missing)))
+  }
+
+  @Test
+  def browsersAreRedirectedToTheLoginPage(): Unit = {
+    val fileUrl = location(request(bob, "POST", baseUrl, "for browsers")).takeWhile(_ != '?')
+    val resp = request(Globals.UNKNOWN_USER, "GET", fileUrl, accept = "text/html,*/*;q=0.8")
+    assertEquals(302, code(resp))
+    val target = resp.toList.flatMap(_.headers).collectFirst { case ("Location", v) => v }.getOrElse(fail("No Location header"))
+    assertTrue(target.contains("login?redirect="), target)
+    assertTrue(target.contains(urlEncode(fileUrl + "?model=")), target)
+    // other requests get 401
+    assertEquals(401, code(request(Globals.UNKNOWN_USER, "HEAD", fileUrl, accept = "text/html")))
   }
 
   @Test

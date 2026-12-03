@@ -152,9 +152,10 @@ class LiftModule extends Logger {
       case BearerAuthentication.Rejected(response) => () => Full(response)
     }
 
-    // dispatch function for checking access to context model
+    // dispatch function for checking access to context model,
+    // CORS preflight requests carry no credentials and are left to the services
     LiftRules.dispatch.append {
-      case req@NotAllowedModel(m) => () => Full(ModelAccess.response(ModelAccess.denial(req), m.getURI))
+      case req@NotAllowedModel(m) if !req.options_? => () => Full(ModelAccess.response(ModelAccess.denial(req), m.getURI))
     }
 
     if (Props.productionMode) {

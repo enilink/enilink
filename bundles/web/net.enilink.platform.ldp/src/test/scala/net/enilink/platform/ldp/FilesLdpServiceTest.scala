@@ -144,12 +144,13 @@ class FilesLdpServiceTest {
   }
 
   @Test
-  def unknownModelAsksAnonymousUsersToLogIn(): Unit = {
+  def unknownModelIsNotFoundForAnonymousUsersWithoutAcls(): Unit = {
+    // without ACLs anonymous users can read every model, so nothing is hidden by asking them to log in
     val missing = model(URIs.createURI("http://example.org/models/missing"))
     for (url <- List(baseUrl, baseUrl + "/sha256-" + "0" * 64)) {
       val resp = request("GET", url, missing, user = Globals.UNKNOWN_USER)
-      assertEquals(401, code(resp), text(resp))
-      assertEquals(List("Basic realm=\"enilink\""), header(resp, "WWW-Authenticate"))
+      assertEquals(404, code(resp), text(resp))
+      assertEquals(List("application/problem+json"), header(resp, "Content-Type"))
     }
   }
 
