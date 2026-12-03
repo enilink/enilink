@@ -166,4 +166,22 @@ class SecureFilesLdpServiceTest {
         resp.toList.flatMap(_.headers).collect { case ("WWW-Authenticate", v) => v })
     }
   }
+
+  @Test
+  def onlyWritersCanPutAndDelete(): Unit = {
+    val data = "put by writers"
+    val key = "sha256-" + java.util.HexFormat.of().formatHex(
+      java.security.MessageDigest.getInstance("SHA-256").digest(data.getBytes(StandardCharsets.UTF_8)))
+    val fileUrl = baseUrl + "/" + key
+
+    assertEquals(403, code(request(alice, "PUT", fileUrl, data)))
+    assertEquals(404, code(request(carl, "PUT", fileUrl, data)))
+    assertEquals(201, code(request(bob, "PUT", fileUrl, data)))
+
+    assertEquals(403, code(request(alice, "DELETE", fileUrl)))
+    assertEquals(404, code(request(carl, "DELETE", fileUrl)))
+    assertEquals(401, code(request(Globals.UNKNOWN_USER, "DELETE", fileUrl)))
+    assertEquals(204, code(request(bob, "DELETE", fileUrl)))
+    assertEquals(404, code(request(alice, "GET", fileUrl)))
+  }
 }
