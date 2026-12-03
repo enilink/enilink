@@ -293,12 +293,16 @@ class LDPHelper extends RestHelper {
           if (handler.isDeletable) {
             // the binary content of non-RDF resources is not deleted from the file store:
             // identical content is stored only once and may be referenced by other resources
+            val content = Attachments.contentOf(m, requestedUri)
             manager.removeRecursive(requestedUri, true)
+            // content that nothing else in the model refers to can't be accessed through the model anymore
+            if (content.nonEmpty) transactional(m)(Attachments.detachUnreferenced(m, content))
             if (res.getURI == requestedUri) new ModelsRest().deleteModel(null, requestedUri)
             val parent = parentUri(requestedUri)
             if (parent.isDefined)
               findModel(parent.get).foreach(m => m.getManager.removeRecursive(res.getURI, true))
-            findModel(container.getURI).map(m => m.getManager.removeRecursive(resourceUri, true));
+            // binary resources created before they were added to their container have none
+            Option(container).foreach(c => findModel(c.getURI).map(m => m.getManager.removeRecursive(resourceUri, true)))
             Full(new UpdateResponse("", LDP.TYPE_RESOURCE))
           } else
             Full(FailedResponse(422, "container configured not deletable", ("Link", constrainedLink) :: Nil))
@@ -333,7 +337,7 @@ class LDPHelper extends RestHelper {
       URIs.createURI(req.request.url.replace(req.hostAndPath + "/", uri.trimSegments(2).toString))
     }
 
-    def createNoneRdfResource(binaryBody: Array[Byte], resourceUri: URI, model: IModel, conf: RdfResourceHandler): Boolean = {
+    def createNoneRdfResource(binaryBody: Array[Byte], container: URI, resourceUri: URI, model: IModel, conf: RdfResourceHandler): Boolean = {
       Globals.fileStore.make.map { fs =>
         val mimeType = req.contentType.openOr("application/octet-stream")
         val fileName = requestedSlug._1
@@ -360,6 +364,10 @@ class LDPHelper extends RestHelper {
             new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_FORMAT, mimeType)
           ).asJava)
         }
+        // like RDF resources, the new resource is contained in the container it was posted to
+        transactional(model) {
+          model.getManager.add(new Statement(container, LDP.PROPERTY_CONTAINS, resourceUri))
+        }
         true
       }.openOr(false)
     }
@@ -384,7 +392,7 @@ class LDPHelper extends RestHelper {
             Full(FailedResponse(result.code(), result.msg(), constraintHeader))
           }
         case Right(Full(noneRdfContent)) if noneRdfContent.length > 0 =>
-          if (createNoneRdfResource(noneRdfContent, resourceUri, m, resConf)) {
+          if (createNoneRdfResource(noneRdfContent, container.getURI, resourceUri, m, resConf)) {
             Full(new UpdateResponse(resourceUri.toString, LDP.TYPE_NONRDFSOURCE))
           } else {
             Full(FailedResponse(500, "failed to create resource", constraintHeader))

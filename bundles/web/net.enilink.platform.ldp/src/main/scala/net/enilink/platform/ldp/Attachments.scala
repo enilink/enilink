@@ -111,4 +111,22 @@ object Attachments {
     val blob = blobUri(key).openOrThrowException("only attached keys are detached")
     model.getManager.remove(List(new StatementPattern(blob, null, null)).asJava)
   }
+
+  /** The blobs that a resource refers to as its content with `dcterms:identifier`. */
+  def contentOf(model: IModel, resource: IReference): List[IReference] =
+    model.getManager.matchAsserted(resource, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, null).toList.asScala.toList
+      .map(_.getObject).collect { case r: IReference if keyOf(r).isDefined => r }.distinct
+
+  /**
+   * Removes the attachment records of those blobs that no statement of the model refers to anymore. Callers should
+   * run this in a transaction.
+   */
+  def detachUnreferenced(model: IModel, blobs: Iterable[IReference]): Unit = {
+    val manager = model.getManager
+    for (blob <- blobs; key <- keyOf(blob)
+         if manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE)
+         && !manager.hasMatchAsserted(null, null, blob)) {
+      detach(model, key)
+    }
+  }
 }
