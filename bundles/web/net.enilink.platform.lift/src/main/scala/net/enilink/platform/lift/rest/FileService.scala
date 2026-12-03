@@ -2,7 +2,7 @@ package net.enilink.platform.lift.rest
 
 import net.enilink.platform.core.blobs.FileStore
 import net.enilink.platform.core.blobs.FileStore.{DigestMismatchException, SizeLimitExceededException}
-import net.enilink.platform.lift.util.Globals
+import net.enilink.platform.lift.util.{Globals, ModelAccess}
 import net.liftweb.common.{Box, Failure, Full, Loggable}
 import net.liftweb.http._
 import net.liftweb.http.provider.HTTPCookie
@@ -236,18 +236,12 @@ object FileService extends CorsHelper with Loggable {
     }
 
   def requireUploadPermission(f: => LiftResponse): LiftResponse =
-    if (!anonymousUploadsAllowed && isAnonymous) unauthorized("You need to be logged in to upload files.")
+    if (!anonymousUploadsAllowed && ModelAccess.isAnonymous) unauthorized("You need to be logged in to upload files.")
     else f
-
-  /** Tests if the current request has no authenticated user. */
-  def isAnonymous: Boolean = Globals.contextUser.vend == Globals.UNKNOWN_USER
-
-  /** Challenge for the HTTP Basic authentication supported by the lift module. */
-  val AuthenticateChallenge: (String, String) = "WWW-Authenticate" -> "Basic realm=\"enilink\""
 
   /** A `401 Unauthorized` problem response with an authentication challenge. */
   def unauthorized(detail: String): LiftResponse = problem(401, "Authentication required", detail) match {
-    case r: InMemoryResponse => r.copy(headers = AuthenticateChallenge :: r.headers)
+    case r: InMemoryResponse => r.copy(headers = ModelAccess.AuthenticateChallenge :: r.headers)
     case other => other
   }
 
