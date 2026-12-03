@@ -154,7 +154,7 @@ class LDPHelperTest {
 
   def send(httpMethod: String, url: String, data: String, hdrs: Map[String, List[String]] = Map.empty,
            // text/plain would be parsed as N-Triples
-           ct: String = "application/octet-stream"): Box[BasicResponse] = {
+           ct: String = "application/octet-stream", helper: LDPHelper = TestLdp): Box[BasicResponse] = {
     val bytes = data.getBytes(StandardCharsets.UTF_8)
     val req = Req(new HTTPRequestServlet(new MockHttpServletRequest(url) {
       method = httpMethod
@@ -165,7 +165,7 @@ class LDPHelperTest {
     val uow = modelSet.getUnitOfWork
     try {
       uow.begin()
-      CurrentReq.doWith(req)(TestLdp(req)().map(_.toResponse))
+      CurrentReq.doWith(req)(helper(req)().map(_.toResponse))
     } finally {
       uow.end()
     }
@@ -256,7 +256,7 @@ class LDPHelperTest {
     assertEquals(201, resp.map(_.code).getOrElse(-1), resp.toString)
     val location = header(resp, "Location").head
     // the URI keeps the ASCII letters of the name
-    assertTrue(location.matches(".*/Bericht-uber-Q3\\.pdf-\\d+"), location)
+    assertTrue(location.matches(".*/Bericht-uber-Q3\\.pdf-[0-9a-f]{8}"), location)
     val download = get(location.replace(containerUri.toString, "http://foo.com/rdf/"))
     assertEquals("slug content", body(download))
     // the download keeps the original name
@@ -280,6 +280,38 @@ class LDPHelperTest {
   @Test
   def slugWithoutSpecialCharactersIsKept(): Unit = {
     val resp = send("POST", "http://foo.com/rdf/", "plain slug", Map("Slug" -> List("plain_name-1.txt")))
-    assertTrue(header(resp, "Location").head.matches(".*/plain_name-1\\.txt-\\d+"), header(resp, "Location").toString)
+    assertTrue(header(resp, "Location").head.matches(".*/plain_name-1\\.txt-[0-9a-f]{8}"), header(resp, "Location").toString)
+  }
+
+  /** A new instance of the endpoint, like after a restart of the server. */
+  def restartedLdp(): LDPHelper = new LDPHelper {
+    register("rdf", containerUri, null)
+  }
+
+  @Test
+  def postAfterRestartDoesntReuseUris(): Unit = {
+    val before = send("POST", "http://foo.com/rdf/", "before restart", Map("Slug" -> List("restart.txt")),
+      helper = restartedLdp())
+    assertEquals(201, before.map(_.code).getOrElse(-1), before.toString)
+    val first = header(before, "Location").head
+
+    val after = send("POST", "http://foo.com/rdf/", "after restart", Map("Slug" -> List("restart.txt")),
+      helper = restartedLdp())
+    assertEquals(201, after.map(_.code).getOrElse(-1), after.toString)
+    val second = header(after, "Location").head
+
+    assertNotEquals(first, second, "a new resource got the URI of an existing one")
+    assertEquals("before restart", body(get(first.replace(containerUri.toString, "http://foo.com/rdf/"))))
+  }
+
+  @Test
+  def putCreatesBinaryResourceUnderRequestedUri(): Unit = {
+    val resp = send("PUT", "http://foo.com/rdf/exact-name.bin", "put content")
+    assertEquals(201, resp.map(_.code).getOrElse(-1), resp.toString)
+    assertEquals(List(containerUri.appendLocalPart("exact-name.bin").toString), header(resp, "Location"))
+    val download = get("http://foo.com/rdf/exact-name.bin")
+    assertEquals("put content", body(download))
+    assertTrue(header(download, "Content-Disposition").exists(_.contains("exact-name.bin")),
+      header(download, "Content-Disposition").toString)
   }
 }
