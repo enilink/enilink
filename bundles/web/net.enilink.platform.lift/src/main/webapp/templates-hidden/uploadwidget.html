@@ -21,10 +21,14 @@
 					"jquery.fileupload" : "/classpath/fileupload/js/jquery.fileupload"
 				}
 			});
+			// files are attached to the model given by the page's "model" parameter
+			var model = new URLSearchParams(window.location.search).get("model") || "";
+			var modelParam = "?model=" + encodeURIComponent(model);
 			require([ "jquery.ui.widget", //
 			"jquery.iframe-transport", // 
 			"jquery.fileupload" ], function() {
 				$('#fileupload').fileupload({
+					url : "/files" + modelParam,
 					dataType : 'json',
 					add : function(e, data) {
 						$('#progress-bar').css('width', '0%');
@@ -38,7 +42,7 @@
 					done : function(e, data) {
 						$.each(data.files, function(index, file) {
 							var div = $("<div>");
-							$("<a>").text(file.name).attr("href", "/files/" + data.result[index].id).appendTo(div);
+							$("<a>").text(file.name).attr("href", data.result[index].url).appendTo(div);
 							div.appendTo($("#files"));
 						});
 						$('#progress').fadeOut();

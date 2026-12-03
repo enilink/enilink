@@ -2,15 +2,12 @@ package net.enilink.platform.ldp
 
 import net.enilink.komma.core._
 import net.enilink.komma.model.{IModel, IModelSet}
-import net.enilink.platform.core.security.ISecureModelSet
 import net.enilink.platform.lift.util.Globals
 import net.enilink.vocab.rdf.RDF
 import net.liftweb.common.{Box, Empty, Failure, Full}
 import net.liftweb.http.{InMemoryResponse, LiftResponse, Req}
 import net.liftweb.util.Helpers.{tryo, urlEncode}
 
-import scala.collection.mutable
-import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
 
 /**
@@ -31,7 +28,7 @@ import scala.jdk.CollectionConverters._
  * and Solid WebID profiles) and the `Link: <...>; rel="describes"` header (RFC 6892). `owl:sameAs` is not used
  * because it would make the documents and the described resources identical.
  */
-object GenericLdpService extends LDPHelper {
+object GenericLdpService extends LDPHelper with ModelLdpSupport {
   val PREFIX = "ldp"
 
   /** Maximum number of members listed for a model container. TODO: support LDP paging. */
@@ -149,12 +146,6 @@ object GenericLdpService extends LDPHelper {
       case _ => Full(FailedResponse(400, s"Invalid absolute IRI: $s", Nil))
     }
 
-  /** Same check as [[net.enilink.platform.lift.util.NotAllowedModel]]. */
-  protected def canRead(m: IModel): Boolean = m.getModelSet match {
-    case sms: ISecureModelSet => sms.isReadableBy(m.getURI, Globals.contextUser.vend)
-    case _ => true
-  }
-
   protected def readableModels(ms: IModelSet): List[IModel] =
     ms.getModels.asScala.toList.filter(canRead).sortBy(_.getURI.toString)
 
@@ -163,35 +154,6 @@ object GenericLdpService extends LDPHelper {
     val query = model.getManager.createQuery(
       s"SELECT DISTINCT ?s WHERE { ?s ?p ?o FILTER isIRI(?s) } LIMIT $MAX_MEMBERS", false)
     query.evaluateRestricted(classOf[IReference]).toList.asScala.toList.sortBy(_.toString)
-  }
-
-  /** Concise bounded description: asserted triples of the resource and, recursively, of its blank nodes. */
-  protected def describe(model: IModel, resource: IReference): List[IStatement] = {
-    val manager = model.getManager
-    val seen = mutable.Set[IReference]()
-    val result = ListBuffer[IStatement]()
-
-    def visit(subject: IReference): Unit = if (seen.add(subject)) {
-      manager.matchAsserted(subject, null, null).toList.asScala.foreach { stmt =>
-        val obj = stmt.getObject match {
-          case v: IValue => v
-          case other => manager.toValue(other) // literals may be mapped to Java objects
-        }
-        result += new Statement(stmt.getSubject, stmt.getPredicate, obj)
-        obj match {
-          case ref: IReference if ref.getURI == null => visit(ref)
-          case _ =>
-        }
-      }
-    }
-
-    visit(resource)
-    result.toList
-  }
-
-  protected def includeContainment(req: Req): Boolean = {
-    val prefs: Int = ReqBodyHelper.preference(req.header(PREFER).openOr(null)).asScala.head._1
-    (prefs & PreferenceHelper.INCLUDE_CONTAINMENT) != 0
   }
 
   protected def ldpUrl(req: Req, model: Option[URI] = None, resource: Option[URI] = None): URI = {

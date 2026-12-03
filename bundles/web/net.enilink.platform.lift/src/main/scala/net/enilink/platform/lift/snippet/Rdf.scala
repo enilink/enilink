@@ -78,7 +78,12 @@ class Rdf extends DispatchSnippet with RDFaTemplates {
       case "manchester" => toManchester(target)
       case "get-url" => target match {
         case ref: IReference if ref.getURI != null && ref.getURI.scheme == "blobs" =>
-          S.contextPath + "/files/" + ref.getURI.opaquePart
+          // files are served in the context of the model that references them
+          val model = (target match {
+            case o: IObject => Full(o.getModel)
+            case _ => Globals.contextModel.vend
+          }).map(m => "?model=" + Helpers.urlEncode(m.getURI.toString)).openOr("")
+          S.contextPath + "/files/" + ref.getURI.opaquePart + model
         case _ => String.valueOf(target)
       }
     }

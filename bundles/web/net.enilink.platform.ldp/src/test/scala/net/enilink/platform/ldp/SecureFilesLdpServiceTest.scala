@@ -1,0 +1,169 @@
+package net.enilink.platform.ldp
+
+import com.google.inject.Guice
+import net.enilink.komma.core.*
+import net.enilink.komma.model.*
+import net.enilink.platform.core.blobs.FileStore
+import net.enilink.platform.core.security.{ISecureEntity, SecureEntitySupport, SecureModelSetSupport, SecurityUtil}
+import net.enilink.platform.lift.util.Globals
+import net.enilink.platform.security.auth.AuthModule
+import net.enilink.vocab.acl.{Authorization, WEBACL}
+import net.enilink.vocab.foaf.Agent
+import net.enilink.vocab.rdf.RDF
+import net.enilink.vocab.rdfs.Resource
+import net.liftweb.common.{Box, Full}
+import net.liftweb.http.*
+import net.liftweb.http.provider.servlet.HTTPRequestServlet
+import net.liftweb.util.Helpers.urlEncode
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.{AfterAll, BeforeAll, Test}
+
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path}
+import java.util.Comparator
+import javax.security.auth.Subject
+import scala.compiletime.uninitialized
+
+object SecureFilesLdpServiceTest {
+  var modelSet: IModelSet = uninitialized
+  var storeDir: Path = uninitialized
+
+  val modelUri: URI = URIs.createURI("http://example.org/models/secure-files")
+  val alice: URI = SecurityUtil.usernameToUri("alice") // read
+  val bob: URI = SecurityUtil.usernameToUri("bob") // read and write
+  val carl: URI = SecurityUtil.usernameToUri("carl") // no access
+
+  @BeforeAll
+  def setup(): Unit = {
+    val module: KommaModule = ModelPlugin.createModelSetModule(classOf[ModelPlugin].getClassLoader)
+    module.includeModule(new AuthModule())
+    module.addBehaviour(classOf[SecureModelSetSupport])
+    module.addConcept(classOf[ISecureEntity])
+    module.addBehaviour(classOf[SecureEntitySupport])
+    val factory = Guice.createInjector(new ModelSetModule(module)).getInstance(classOf[IModelSetFactory])
+
+    val config = new LinkedHashGraph()
+    val msUri = URIs.createURI("test:secureFilesModelSet")
+    config.add(msUri, RDF.PROPERTY_TYPE, MODELS.TYPE_MODELSET)
+    config.add(msUri, RDF.PROPERTY_TYPE, MODELS.NAMESPACE_URI.appendLocalPart("MemoryModelSet"))
+    config.add(msUri, MODELS.NAMESPACE_URI.appendLocalPart("inference"), false)
+    modelSet = factory.createModelSet(msUri, config)
+    Globals.contextModelSet.default.set(Full(modelSet))
+    storeDir = Files.createTempDirectory("secure-files-ldp-test")
+    Globals.fileStore.default.set(new FileStore(storeDir))
+
+    val uow = modelSet.getUnitOfWork
+    uow.begin()
+    try {
+      modelSet.createModel(modelUri).setLoaded(true)
+      val em = modelSet.getMetaDataManager
+      createAcl(em, alice, modelUri, WEBACL.MODE_READ)
+      createAcl(em, bob, modelUri, WEBACL.MODE_READ)
+      createAcl(em, bob, modelUri, WEBACL.MODE_WRITE)
+    } finally {
+      uow.end()
+    }
+  }
+
+  def createAcl(em: IEntityManager, agent: IReference, target: IReference, mode: IReference): Unit = {
+    val auth = em.create(classOf[Authorization])
+    auth.setAclAccessTo(em.find(target, classOf[Resource]))
+    auth.setAclAgent(em.find(agent, classOf[Agent]))
+    auth.getAclMode.add(em.find(mode, classOf[net.enilink.vocab.rdfs.Class]))
+  }
+
+  @AfterAll
+  def tearDown(): Unit = {
+    modelSet.dispose()
+    modelSet = null
+    Files.walk(storeDir).sorted(Comparator.reverseOrder()).forEach(p => Files.delete(p))
+  }
+}
+
+/**
+ * Tests that access to files follows the ACLs of the model they are attached to.
+ */
+class SecureFilesLdpServiceTest {
+  import SecureFilesLdpServiceTest.*
+
+  val baseUrl = "http://foo.com/files"
+
+  /** Runs a request as the given user, like the lift module does for authenticated requests. */
+  def request(user: URI, httpMethod: String, url: String, data: String = null): Box[BasicResponse] = {
+    val params = List("model" -> modelUri.toString)
+    val httpRequest = new MockHttpServletRequest(url) {
+      method = httpMethod
+      parameters = params
+      headers = Map("Slug" -> List("file.txt"))
+      if (data != null) {
+        body = data.getBytes(StandardCharsets.UTF_8)
+        contentType = "text/plain"
+      }
+
+      override def getQueryString(): String = params.map { case (k, v) => s"$k=${urlEncode(v)}" }.mkString("&")
+    }
+    val req = Req(new HTTPRequestServlet(httpRequest, null), Nil, System.nanoTime)
+    val uow = modelSet.getUnitOfWork
+    uow.begin()
+    try {
+      Subject.callAs(SecurityUtil.subjectForUser(user), () =>
+        CurrentReq.doWith(req) {
+          Globals.contextUser.doWith(user) {
+            FilesLdpService(req)().map(_.toResponse)
+          }
+        })
+    } finally {
+      uow.end()
+    }
+  }
+
+  def code(resp: Box[BasicResponse]): Int = resp.map(_.code).getOrElse(-1)
+
+  def location(resp: Box[BasicResponse]): String =
+    resp.toList.flatMap(_.headers).collectFirst { case ("Location", v) => v }.getOrElse(fail("No Location header"))
+
+  def drain(resp: Box[BasicResponse]): Unit = resp.foreach {
+    case StreamingResponse(in, onEnd, _, _, _, _) => try in.readAllBytes() finally onEnd()
+    case _ =>
+  }
+
+  @Test
+  def writersCanAttachAndReadersCanDownload(): Unit = {
+    val upload = request(bob, "POST", baseUrl, "shared with readers")
+    assertEquals(201, code(upload))
+    val fileUrl = location(upload).takeWhile(_ != '?')
+
+    val download = request(alice, "GET", fileUrl)
+    assertEquals(200, code(download))
+    drain(download)
+  }
+
+  @Test
+  def readersCannotAttach(): Unit = {
+    val resp = request(alice, "POST", baseUrl, "not allowed")
+    assertEquals(403, code(resp))
+  }
+
+  @Test
+  def othersDontSeeModelOrFiles(): Unit = {
+    val fileUrl = location(request(bob, "POST", baseUrl, "private")).takeWhile(_ != '?')
+    // the model is reported as missing, not as forbidden
+    assertEquals(404, code(request(carl, "GET", baseUrl)))
+    assertEquals(404, code(request(carl, "GET", fileUrl)))
+    assertEquals(404, code(request(carl, "POST", baseUrl, "attach")))
+  }
+
+  @Test
+  def anonymousUsersAreAskedToLogIn(): Unit = {
+    val fileUrl = location(request(bob, "POST", baseUrl, "login required")).takeWhile(_ != '?')
+    for (resp <- List(
+      request(Globals.UNKNOWN_USER, "GET", baseUrl),
+      request(Globals.UNKNOWN_USER, "HEAD", fileUrl),
+      request(Globals.UNKNOWN_USER, "GET", fileUrl),
+      request(Globals.UNKNOWN_USER, "POST", baseUrl, "attach"))) {
+      assertEquals(401, code(resp))
+      assertEquals(List("Basic realm=\"enilink\""),
+        resp.toList.flatMap(_.headers).collect { case ("WWW-Authenticate", v) => v })
+    }
+  }
+}
