@@ -3,7 +3,7 @@ package net.enilink.platform.ldp
 import java.io.{ByteArrayOutputStream, OutputStream}
 import java.nio.charset.StandardCharsets
 import java.time.Instant
-import java.util.{Comparator, Properties}
+import java.util.Comparator
 
 import javax.xml.datatype.XMLGregorianCalendar
 import net.enilink.komma.core._
@@ -338,12 +338,6 @@ class LDPHelper extends RestHelper {
         val mimeType = req.contentType.openOr("application/octet-stream")
         val fileName = requestedSlug._1
         val fsKey = fs.store(binaryBody)
-        val props = new Properties
-        props.setProperty("contentType", mimeType)
-        // FileService decides between inline and attachment based on the media type
-        props.setProperty("fileName", fileName)
-        fs.setProperties(fsKey, props)
-        println("stored resource: " + fileName + " as binary content type= " + mimeType + " with key=" + fsKey)
         val resourceModel = if (conf.isSeparateModel) {
           val m = model.getModelSet.createModel(resourceUri)
           m.setLoaded(true)
@@ -352,16 +346,20 @@ class LDPHelper extends RestHelper {
           model
         }
         val resourceManager = resourceModel.getManager
-        //add server-managed properties
-        //FIXME use mapping
-        resourceManager.add(List(
-          new Statement(resourceUri, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
-          new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_CREATED, new Literal(Instant.now.toString, XMLSCHEMA.TYPE_DATETIME)),
-          new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, URIs.createURI(s"""blobs:$fsKey""")),
-          new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_TITLE, fileName),
-          new Statement(resourceUri, RDFS.PROPERTY_LABEL, fileName),
-          new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_FORMAT, mimeType)
-        ).asJava)
+        transactional(resourceModel) {
+          // the content may only be served through models that it is attached to
+          Attachments.attach(resourceModel, fsKey, mimeType, fileName, binaryBody.length)
+          //add server-managed properties
+          //FIXME use mapping
+          resourceManager.add(List(
+            new Statement(resourceUri, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
+            new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_CREATED, new Literal(Instant.now.toString, XMLSCHEMA.TYPE_DATETIME)),
+            new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, URIs.createURI(s"""blobs:$fsKey""")),
+            new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_TITLE, fileName),
+            new Statement(resourceUri, RDFS.PROPERTY_LABEL, fileName),
+            new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_FORMAT, mimeType)
+          ).asJava)
+        }
         true
       }.openOr(false)
     }
@@ -580,10 +578,14 @@ class LDPHelper extends RestHelper {
               Globals.fileStore.make.map { fs => {
                 // the previous content is kept since it may be referenced by other resources
                 val fk = fs.store(bin)
-                res.fileName(fileName)
-                res.identifier(URIs.createURI(s"""blobs:$fk"""))
-                res.format(req.contentType.openOr("application/octet-stream"))
-                println(s" content of ${res.fileName()} replaced with file key: ${fk}, content type: ${res.format()} ")
+                val format = req.contentType.openOr("application/octet-stream")
+                transactional(m) {
+                  // the content may only be served through models that it is attached to
+                  Attachments.attach(m, fk, format, fileName, bin.length)
+                  res.fileName(fileName)
+                  res.identifier(URIs.createURI(s"""blobs:$fk"""))
+                  res.format(format)
+                }
                 new OperationResponse()
               }
               }
@@ -754,11 +756,36 @@ class LDPHelper extends RestHelper {
     content
   }
 
+  /**
+   * The description of a non-RDF resource. It is empty if the resource refers to content that isn't attached to
+   * the model, since users who can write the model could otherwise read any content whose key they know.
+   */
   def getNoneRdfContent(m: IModel, resourceUri: URI): ContainerContent = {
     val content = new ContainerContent(Nil, m.getURI.toString)
-    content ++= m.getManager.`match`(resourceUri, null, null).toSet
-    content.addRelType(LDP.TYPE_NONRDFSOURCE)
+    val stmts = m.getManager.`match`(resourceUri, null, null).toSet.asScala
+    val blobs = stmts.filter(_.getPredicate == DCTERMS.DCTERMS_PROPERTY_IDENTIFIER).map(_.getObject).collect {
+      case r: IReference if Attachments.keyOf(r).isDefined => r
+    }
+    if (blobs.forall(Attachments.isAttached(m, _))) {
+      content ++= stmts
+      content.addRelType(LDP.TYPE_NONRDFSOURCE)
+    }
     content
+  }
+
+  /** Runs `f` in a transaction of the model's manager. */
+  protected def transactional[A](m: IModel)(f: => A): A = {
+    val tx = m.getManager.getTransaction
+    tx.begin()
+    try {
+      val result = f
+      tx.commit()
+      result
+    } catch {
+      case e: Throwable =>
+        if (tx.isActive) tx.rollback()
+        throw e
+    }
   }
 
   /** Append a link to an existing Link header or add a new one. */

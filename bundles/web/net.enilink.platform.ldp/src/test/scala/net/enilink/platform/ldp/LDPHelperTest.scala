@@ -1,8 +1,9 @@
 package net.enilink.platform.ldp
 
 import com.google.inject.Guice
-import net.enilink.komma.core.{KommaModule, Statement, URI, URIs}
+import net.enilink.komma.core.{KommaModule, Literal, Statement, URI, URIs}
 import net.enilink.komma.model.*
+import net.enilink.platform.core.blobs.FileStore
 import net.enilink.platform.lift.util.Globals
 import net.enilink.vocab.rdf.RDF
 import net.liftweb.common.{Box, Full}
@@ -12,6 +13,8 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.{AfterAll, BeforeAll, Test}
 
 import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path}
+import java.util.Comparator
 import scala.compiletime.uninitialized
 import scala.jdk.CollectionConverters.*
 
@@ -20,6 +23,7 @@ import scala.jdk.CollectionConverters.*
  */
 object LDPHelperTest {
   var modelSet: IModelSet = uninitialized
+  var storeDir: Path = uninitialized
 
   /** Root container whose IRIs differ from the request URLs (http://foo.com/rdf/...). */
   val containerUri: URI = URIs.createURI("http://example.org/rdf/")
@@ -37,6 +41,8 @@ object LDPHelperTest {
     val factory: IModelSetFactory = Guice.createInjector(new ModelSetModule(module)).getInstance(classOf[IModelSetFactory])
     modelSet = factory.createModelSet(MODELS.NAMESPACE_URI.appendFragment("MemoryModelSet"))
     Globals.contextModelSet.default.set(Full(modelSet))
+    storeDir = Files.createTempDirectory("ldp-helper-test")
+    Globals.fileStore.default.set(new FileStore(storeDir))
 
     val uow = modelSet.getUnitOfWork
     uow.begin()
@@ -58,6 +64,7 @@ object LDPHelperTest {
   def tearDown(): Unit = {
     modelSet.dispose()
     modelSet = null
+    Files.walk(storeDir).sorted(Comparator.reverseOrder()).forEach(p => Files.delete(p))
   }
 }
 
@@ -112,5 +119,87 @@ class LDPHelperTest {
   def resourceDescribesResourceIri(): Unit = {
     assertDescribes("http://foo.com/rdf/res1", resourceUri)
     assertTrue(body(get("http://foo.com/rdf/res1")).contains("\"value\""))
+  }
+
+  /**
+   * A user who can write the container's model, but never uploaded the content, must not be able to read it
+   * by adding a binary resource that refers to its key.
+   */
+  @Test
+  def binaryResourceWithKnownKeyDoesntServeForeignContent(): Unit = {
+    // content that was uploaded elsewhere, e.g. attached to another model
+    val key = Globals.fileStore.vend.store("foreign content".getBytes(StandardCharsets.UTF_8))
+    val forged = containerUri.appendLocalPart("forged")
+    val uow = modelSet.getUnitOfWork
+    uow.begin()
+    try {
+      modelSet.getModel(containerUri, false).getManager.add(List(
+        new Statement(containerUri, LDP.PROPERTY_CONTAINS, forged),
+        new Statement(forged, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
+        new Statement(forged, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, URIs.createURI("blobs:" + key)),
+        new Statement(forged, DCTERMS.DCTERMS_PROPERTY_FORMAT, new Literal("text/plain"))
+      ).asJava)
+    } finally {
+      uow.end()
+    }
+
+    val resp = get("http://foo.com/rdf/forged")
+    val text = resp match {
+      case Full(InMemoryResponse(data, _, _, _)) => new String(data, StandardCharsets.UTF_8)
+      case _ => ""
+    }
+    assertFalse(text.contains("foreign content"), "content of a foreign blob was served")
+    assertEquals(404, resp.map(_.code).getOrElse(-1), text)
+  }
+
+  def send(httpMethod: String, url: String, data: String, hdrs: Map[String, List[String]] = Map.empty): Box[BasicResponse] = {
+    val bytes = data.getBytes(StandardCharsets.UTF_8)
+    val req = Req(new HTTPRequestServlet(new MockHttpServletRequest(url) {
+      method = httpMethod
+      headers = hdrs
+      this.body = bytes
+      // text/plain would be parsed as N-Triples
+      contentType = "application/octet-stream"
+    }, null), Nil, System.nanoTime)
+    val uow = modelSet.getUnitOfWork
+    try {
+      uow.begin()
+      CurrentReq.doWith(req)(TestLdp(req)().map(_.toResponse))
+    } finally {
+      uow.end()
+    }
+  }
+
+  def attachedKeys(m: URI): List[String] = {
+    val uow = modelSet.getUnitOfWork
+    uow.begin()
+    try Attachments.list(modelSet.getModel(m, false)).map(_.opaquePart)
+    finally uow.end()
+  }
+
+  @Test
+  def postedBinaryResourceIsAttachedAndServed(): Unit = {
+    val resp = send("POST", "http://foo.com/rdf/", "posted content", Map("Slug" -> List("posted.txt")))
+    assertEquals(201, resp.map(_.code).getOrElse(-1), resp.toString)
+    val location = header(resp, "Location").head
+    val key = Globals.fileStore.vend.store("posted content".getBytes(StandardCharsets.UTF_8))
+    assertTrue(attachedKeys(containerUri).contains(key))
+    val requestUrl = location.replace(containerUri.toString, "http://foo.com/rdf/")
+    val download = get(requestUrl)
+    assertEquals(200, download.map(_.code).getOrElse(-1), download.toString)
+    assertEquals("posted content", body(download))
+  }
+
+  @Test
+  def putReplacesBinaryContent(): Unit = {
+    val location = header(send("POST", "http://foo.com/rdf/", "old content", Map("Slug" -> List("replaced.txt"))),
+      "Location").head
+    val requestUrl = location.replace(containerUri.toString, "http://foo.com/rdf/")
+    val etag = header(get(requestUrl), "ETag").head
+    val resp = send("PUT", requestUrl, "new content", Map("If-Match" -> List(etag)))
+    assertTrue(resp.map(_.code).exists(c => c >= 200 && c < 300), resp.toString)
+    val key = Globals.fileStore.vend.store("new content".getBytes(StandardCharsets.UTF_8))
+    assertTrue(attachedKeys(containerUri).contains(key))
+    assertEquals("new content", body(get(requestUrl)))
   }
 }
