@@ -3,13 +3,14 @@ package net.enilink.platform.ldp
 import java.io.{ByteArrayOutputStream, OutputStream}
 import java.nio.charset.StandardCharsets
 import java.time.Instant
-import java.util.{Comparator, Properties}
+import java.util.Comparator
 
 import javax.xml.datatype.XMLGregorianCalendar
 import net.enilink.komma.core._
 import net.enilink.komma.model.{IModel, ModelUtil}
 import net.enilink.platform.ldp.config._
 import net.enilink.platform.ldp.impl.OperationResponse
+import net.enilink.platform.lift.rest.FileService
 import net.enilink.platform.lift.util.Globals
 import net.enilink.platform.web.rest.ModelsRest
 import net.enilink.vocab.rdf.RDF
@@ -49,8 +50,6 @@ class LDPHelper extends RestHelper {
   // FIXME add this parameter to configurations
   val TIME_SLOT = 60000
 
-  val requestCounts = scala.collection.mutable.Map[String, Int]()
-  var reqNr: Int = 0; //LDP servers that allow member creation via POST SHOULD NOT re-use URIs (also if resource deleted).
   var createNewFromPut = false // to know if the new created resource from POST or PUT
 
   // turtle/json-ld distinction is made by tjSel and using the Convertible in cvt below
@@ -293,12 +292,18 @@ class LDPHelper extends RestHelper {
           if (handler.isDeletable) {
             // the binary content of non-RDF resources is not deleted from the file store:
             // identical content is stored only once and may be referenced by other resources
-            manager.removeRecursive(requestedUri, true)
+            transactional(m) {
+              val content = Attachments.contentOf(m, requestedUri)
+              manager.removeRecursive(requestedUri, true)
+              // content that nothing else in the model refers to can't be accessed through the model anymore
+              Attachments.detachUnreferenced(m, content)
+            }
             if (res.getURI == requestedUri) new ModelsRest().deleteModel(null, requestedUri)
             val parent = parentUri(requestedUri)
             if (parent.isDefined)
               findModel(parent.get).foreach(m => m.getManager.removeRecursive(res.getURI, true))
-            findModel(container.getURI).map(m => m.getManager.removeRecursive(resourceUri, true));
+            // binary resources created before they were added to their container have none
+            Option(container).foreach(c => findModel(c.getURI).map(m => m.getManager.removeRecursive(resourceUri, true)))
             Full(new UpdateResponse("", LDP.TYPE_RESOURCE))
           } else
             Full(FailedResponse(422, "container configured not deletable", ("Link", constrainedLink) :: Nil))
@@ -315,6 +320,31 @@ class LDPHelper extends RestHelper {
     }
   }
 
+  /**
+   * A URI for a new member of the container that isn't in use: the segment with a random suffix. LDP servers
+   * should not reuse URIs, even those of deleted resources, which a counter or the plain segment can't ensure
+   * since nothing is left of deleted resources.
+   */
+  protected def newMemberUri(container: URI, segment: String, m: IModel): URI =
+    Iterator.continually {
+      container.appendLocalPart(segment + "-" + f"${java.util.concurrent.ThreadLocalRandom.current.nextInt()}%08x")
+    }.find(uri => !isInUse(uri, m)).get
+
+  /** Tests if a URI is used as a resource in the model or as a model of the model set. */
+  protected def isInUse(uri: URI, m: IModel): Boolean = {
+    val manager = m.getManager
+    manager.hasMatch(uri, null, null) || manager.hasMatch(null, null, uri) ||
+      Option(m.getModelSet.getModel(uri, false)).isDefined
+  }
+
+  /**
+   * Turns a name into a URI segment: accents are removed and all other characters except `A-Z a-z 0-9 - _ .`
+   * are replaced with `-`.
+   */
+  protected def uriSegment(name: String): String =
+    java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFD).replaceAll("\\p{M}", "")
+      .replaceAll("[^A-Za-z0-9-_.]", "-")
+
   // POST
   protected def createContent(refs: List[String], req: Req, uri: URI, config: BasicContainerHandler, fromPut: Boolean): Box[Convertible] = {
     val defaultName = if (fromPut) {
@@ -322,9 +352,14 @@ class LDPHelper extends RestHelper {
     } else {
       DEFAULT_NAME
     }
-    reqNr += 1
 
-    def requestedSlug = (req.header(SLUG).openOr(defaultName).replaceAll("[^A-Za-z0-9-_.]", "-"), reqNr)
+    // Slug headers are percent-encoded UTF-8 (RFC 5023)
+    val slug = req.header(SLUG).toOption.map(FileService.decodeSlug)
+
+    val segment = uriSegment(slug.getOrElse(defaultName))
+
+    // the readable name of a binary resource, the URI only keeps the ASCII letters of it
+    def requestedFileName = slug.flatMap(FileService.cleanFileName).getOrElse(segment)
 
     // the container that the new Resource will be added to it
     def requestedUri = if (fromPut) {
@@ -333,17 +368,11 @@ class LDPHelper extends RestHelper {
       URIs.createURI(req.request.url.replace(req.hostAndPath + "/", uri.trimSegments(2).toString))
     }
 
-    def createNoneRdfResource(binaryBody: Array[Byte], resourceUri: URI, model: IModel, conf: RdfResourceHandler): Boolean = {
+    def createNoneRdfResource(binaryBody: Array[Byte], container: URI, resourceUri: URI, model: IModel, conf: RdfResourceHandler): Boolean = {
       Globals.fileStore.make.map { fs =>
         val mimeType = req.contentType.openOr("application/octet-stream")
-        val fileName = requestedSlug._1
+        val fileName = requestedFileName
         val fsKey = fs.store(binaryBody)
-        val props = new Properties
-        props.setProperty("contentType", mimeType)
-        // FileService decides between inline and attachment based on the media type
-        props.setProperty("fileName", fileName)
-        fs.setProperties(fsKey, props)
-        println("stored resource: " + fileName + " as binary content type= " + mimeType + " with key=" + fsKey)
         val resourceModel = if (conf.isSeparateModel) {
           val m = model.getModelSet.createModel(resourceUri)
           m.setLoaded(true)
@@ -352,29 +381,33 @@ class LDPHelper extends RestHelper {
           model
         }
         val resourceManager = resourceModel.getManager
-        //add server-managed properties
-        //FIXME use mapping
-        resourceManager.add(List(
-          new Statement(resourceUri, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
-          new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_CREATED, new Literal(Instant.now.toString, XMLSCHEMA.TYPE_DATETIME)),
-          new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, URIs.createURI(s"""blobs:$fsKey""")),
-          new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_TITLE, fileName),
-          new Statement(resourceUri, RDFS.PROPERTY_LABEL, fileName),
-          new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_FORMAT, mimeType)
-        ).asJava)
+        transactional(resourceModel) {
+          // the content may only be served through models that it is attached to
+          Attachments.attach(resourceModel, fsKey, mimeType, fileName, binaryBody.length, directly = false)
+          //add server-managed properties
+          //FIXME use mapping
+          resourceManager.add(List(
+            new Statement(resourceUri, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
+            new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_CREATED, new Literal(Instant.now.toString, XMLSCHEMA.TYPE_DATETIME)),
+            new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, URIs.createURI(s"""blobs:$fsKey""")),
+            new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_TITLE, fileName),
+            new Statement(resourceUri, RDFS.PROPERTY_LABEL, fileName),
+            new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_FORMAT, mimeType)
+          ).asJava)
+        }
+        // like RDF resources, the new resource is contained in the container it was posted to
+        transactional(model) {
+          model.getManager.add(new Statement(container, LDP.PROPERTY_CONTAINS, resourceUri))
+        }
         true
       }.openOr(false)
     }
 
-    // LDP servers that allow member creation via POST SHOULD NOT re-use URIs. also if the resource was deleted
-    val resourceName = if (fromPut) {
-      requestedSlug._1
-    } else {
-      requestedSlug._1 + "-" + requestedSlug._2
-    }
-
     def createRdfResource[C <: LdpContainer, RH <: RdfResourceHandler, CH <: ContainerHandler](container: C, m: IModel, resConf: RH, containerConf: CH): Box[Convertible] = {
-      val resourceUri = container.getURI.appendLocalPart(resourceName)
+      // PUT creates the resource under the requested URI, POST under a new one
+      val resourceUri =
+        if (fromPut) container.getURI.appendLocalPart(segment)
+        else newMemberUri(container.getURI, segment, m)
       getBodyEntity(req, resourceUri.toString) match {
         case Left(rdf) =>
           val body = new ReqBodyHelper(rdf, resourceUri)
@@ -386,7 +419,7 @@ class LDPHelper extends RestHelper {
             Full(FailedResponse(result.code(), result.msg(), constraintHeader))
           }
         case Right(Full(noneRdfContent)) if noneRdfContent.length > 0 =>
-          if (createNoneRdfResource(noneRdfContent, resourceUri, m, resConf)) {
+          if (createNoneRdfResource(noneRdfContent, container.getURI, resourceUri, m, resConf)) {
             Full(new UpdateResponse(resourceUri.toString, LDP.TYPE_NONRDFSOURCE))
           } else {
             Full(FailedResponse(500, "failed to create resource", constraintHeader))
@@ -578,12 +611,19 @@ class LDPHelper extends RestHelper {
             else {
               val fileName = res.fileName()
               Globals.fileStore.make.map { fs => {
-                // the previous content is kept since it may be referenced by other resources
+                // the previous content stays in the file store since it may be referenced by other resources
                 val fk = fs.store(bin)
-                res.fileName(fileName)
-                res.identifier(URIs.createURI(s"""blobs:$fk"""))
-                res.format(req.contentType.openOr("application/octet-stream"))
-                println(s" content of ${res.fileName()} replaced with file key: ${fk}, content type: ${res.format()} ")
+                val format = req.contentType.openOr("application/octet-stream")
+                transactional(m) {
+                  val previous = Attachments.contentOf(m, resourceUri)
+                  // the content may only be served through models that it is attached to
+                  Attachments.attach(m, fk, format, fileName, bin.length, directly = false)
+                  res.fileName(fileName)
+                  res.identifier(URIs.createURI(s"""blobs:$fk"""))
+                  res.format(format)
+                  // like after DELETE, previous content that nothing else refers to isn't accessible anymore
+                  Attachments.detachUnreferenced(m, previous)
+                }
                 new OperationResponse()
               }
               }
@@ -678,9 +718,28 @@ class LDPHelper extends RestHelper {
 
     def isEmpty: Boolean = 0 == stmts.size
 
-    def fileKey: Option[String] = stmts.find(stmt => stmt.getPredicate == URIs.createURI("http://purl.org/dc/terms/identifier")) match {
-      case Some(stmt) => Some(stmt.getObject.asInstanceOf[IReference].getURI.localPart())
-      case None => None
+    /**
+     * The key of the content of a non-RDF resource. It is only taken from `blobs:` URIs, since only those are
+     * checked for an attachment to the model by [[getNoneRdfContent]].
+     */
+    def fileKey: Option[String] = stmts.filter(_.getPredicate == DCTERMS.DCTERMS_PROPERTY_IDENTIFIER)
+      .map(_.getObject).collect { case r: IReference => r }.flatMap(Attachments.keyOf).sorted.headOption
+
+    /** The file name of a non-RDF resource as recorded by the resource itself. */
+    def fileName: Option[String] = stmts.find(_.getPredicate == DCTERMS.DCTERMS_PROPERTY_TITLE).map(_.getObject)
+      .collect {
+        case s: String => s
+        case l: ILiteral => l.getLabel
+      }.flatMap(FileService.cleanFileName)
+
+    /**
+     * Headers for the content of a non-RDF resource, like for files: only safe media types are shown inline,
+     * everything else is downloaded under the resource's file name.
+     */
+    def binaryHeaders(contentType: String): List[(String, String)] = {
+      val disposition = if (FileService.InlineTypes.contains(FileService.baseType(contentType))) "inline" else "attachment"
+      fileName.orElse(fileKey).map(name => "Content-Disposition" -> FileService.contentDisposition(disposition, name)).toList :::
+        List("X-Content-Type-Options" -> "nosniff", "Content-Security-Policy" -> FileService.ContentSecurityPolicy)
     }
 
     /** The media type of a non-RDF resource as recorded by the resource itself. */
@@ -726,11 +785,14 @@ class LDPHelper extends RestHelper {
           case e: Exception => e.printStackTrace(); Failure("Unable to generate " + mimeType + ": " + e.getMessage, Full(e), Empty)
         }
       }
-      else {
-        Globals.fileStore.make.map { fs =>
-          Using.resource(fs.openStream(fileKey.get))(_.transferTo(output))
-        }
-        Full((output.size, output, mimeType, linkHeaders))
+      else fileKey match {
+        case Some(key) =>
+          Globals.fileStore.make.map { fs =>
+            Using.resource(fs.openStream(key))(_.transferTo(output))
+          }
+          val contentType = FileService.safeContentType(mimeType)
+          Full((output.size, output, contentType, linkHeaders ::: binaryHeaders(contentType)))
+        case None => Failure("Unable to generate " + mimeType + ": the resource has no content")
       }
     }
 
@@ -754,11 +816,36 @@ class LDPHelper extends RestHelper {
     content
   }
 
+  /**
+   * The description of a non-RDF resource. It is empty if the resource refers to content that isn't attached to
+   * the model, since users who can write the model could otherwise read any content whose key they know.
+   */
   def getNoneRdfContent(m: IModel, resourceUri: URI): ContainerContent = {
     val content = new ContainerContent(Nil, m.getURI.toString)
-    content ++= m.getManager.`match`(resourceUri, null, null).toSet
-    content.addRelType(LDP.TYPE_NONRDFSOURCE)
+    val stmts = m.getManager.`match`(resourceUri, null, null).toSet.asScala
+    val blobs = stmts.filter(_.getPredicate == DCTERMS.DCTERMS_PROPERTY_IDENTIFIER).map(_.getObject).collect {
+      case r: IReference if Attachments.keyOf(r).isDefined => r
+    }
+    if (blobs.forall(Attachments.isAttached(m, _))) {
+      content ++= stmts
+      content.addRelType(LDP.TYPE_NONRDFSOURCE)
+    }
     content
+  }
+
+  /** Runs `f` in a transaction of the model's manager. */
+  protected def transactional[A](m: IModel)(f: => A): A = {
+    val tx = m.getManager.getTransaction
+    tx.begin()
+    try {
+      val result = f
+      tx.commit()
+      result
+    } catch {
+      case e: Throwable =>
+        if (tx.isActive) tx.rollback()
+        throw e
+    }
   }
 
   /** Append a link to an existing Link header or add a new one. */

@@ -1,8 +1,11 @@
 <div>
 	<h1>Drag files onto this area</h1>
 
-	<input id="fileupload" type="file" name="files[]" data-url="/files"
-		multiple>
+	<!-- Lift adds the context path to the form's action -->
+	<form id="fileupload-form" action="/files" method="post"
+		enctype="multipart/form-data">
+		<input id="fileupload" type="file" name="files[]" multiple>
+	</form>
 
 	<div id="progress"
 		style="width: 20em; border: 1pt solid silver; display: none">
@@ -21,10 +24,22 @@
 					"jquery.fileupload" : "/classpath/fileupload/js/jquery.fileupload"
 				}
 			});
+			// files are attached to the model given by the page's "model" parameter
+			var model = new URLSearchParams(window.location.search).get("model");
+			if (!model) {
+				$('#fileupload').prop('disabled', true);
+				$('<div class="alert alert-warning">').text(
+					'Files can only be uploaded to a model. Open this page with the parameter "model".')
+					.appendTo($('#files'));
+				return;
+			}
+			var filesUrl = $('#fileupload-form').attr('action');
+			var modelParam = "?model=" + encodeURIComponent(model);
 			require([ "jquery.ui.widget", //
 			"jquery.iframe-transport", // 
 			"jquery.fileupload" ], function() {
 				$('#fileupload').fileupload({
+					url : filesUrl + modelParam,
 					dataType : 'json',
 					add : function(e, data) {
 						$('#progress-bar').css('width', '0%');
@@ -38,9 +53,19 @@
 					done : function(e, data) {
 						$.each(data.files, function(index, file) {
 							var div = $("<div>");
-							$("<a>").text(file.name).attr("href", "/files/" + data.result[index].id).appendTo(div);
+							$("<a>").text(file.name).attr("href", data.result[index].url).appendTo(div);
 							div.appendTo($("#files"));
 						});
+						$('#progress').fadeOut();
+					},
+					fail : function(e, data) {
+						// errors are reported as problem details (RFC 9457)
+						var problem = data.jqXHR && data.jqXHR.responseJSON;
+						if (!problem && data.jqXHR) {
+							try { problem = JSON.parse(data.jqXHR.responseText); } catch (err) {}
+						}
+						var message = problem && (problem.detail || problem.title) || data.errorThrown || 'Upload failed';
+						$('<div class="alert alert-danger">').text(message).appendTo($('#files'));
 						$('#progress').fadeOut();
 					}
 				});

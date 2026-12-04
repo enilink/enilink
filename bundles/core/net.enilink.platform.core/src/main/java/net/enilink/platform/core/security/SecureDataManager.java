@@ -23,7 +23,6 @@ import net.enilink.komma.core.IStatement;
 import net.enilink.komma.core.IStatementPattern;
 import net.enilink.komma.core.ITransaction;
 import net.enilink.komma.core.IValue;
-import net.enilink.komma.core.KommaException;
 import net.enilink.komma.core.URI;
 import net.enilink.komma.dm.IDataManager;
 import net.enilink.komma.dm.IDataManagerQuery;
@@ -246,14 +245,14 @@ public class SecureDataManager extends DelegatingDataManager {
 						// no statements exists about the resource, so don't
 						// care
 					} else {
-						throw new KommaException("Changing the resource "
+						throw new AccessDeniedException("Changing the resource "
 								+ resource + " is not allowed.");
 					}
 				}
 				flushOperations();
 			}
 			if (!blockedOps.isEmpty()) {
-				throw new KommaException(
+				throw new AccessDeniedException(
 						"Some statements violate the security constraints.");
 			}
 		}
@@ -317,7 +316,7 @@ public class SecureDataManager extends DelegatingDataManager {
 					} else if (s.getURI() == null) {
 						block(op);
 					} else {
-						throw new KommaException(
+						throw new AccessDeniedException(
 								"Modification is denied for resource: " + s);
 					}
 				}
@@ -382,7 +381,7 @@ public class SecureDataManager extends DelegatingDataManager {
 						// test if write mode is sufficient for remove
 						// operations
 						if (!op.isAdd() && writeMode != WriteMode.MODIFY) {
-							throw new KommaException(
+							throw new AccessDeniedException(
 									"Insufficient access rights for execution a remove operation with the pattern: "
 											+ op.stmt);
 						}
@@ -465,7 +464,7 @@ public class SecureDataManager extends DelegatingDataManager {
 						// test if a persistent chain exists from a writable
 						// resource
 						if (writeModeFromChain((IReference) o) == WriteMode.NONE) {
-							throw new KommaException(
+							throw new AccessDeniedException(
 									"Write access to blank node has been denied: "
 											+ o);
 						}
@@ -475,7 +474,7 @@ public class SecureDataManager extends DelegatingDataManager {
 			// restrict the modification of ACLs
 			IReference p = stmt.getPredicate();
 			if (isAdd && WEBACL.PROPERTY_ACCESSTOCLASS.equals(p)) {
-				throw new KommaException(
+				throw new AccessDeniedException(
 						"Adding access contraints for classes of resources is not allowed.");
 			} else if (WEBACL.PROPERTY_ACCESSTO.equals(p)) {
 				if (o instanceof IReference
@@ -492,7 +491,7 @@ public class SecureDataManager extends DelegatingDataManager {
 						return WriteMode.MODIFY;
 					}
 				} else {
-					throw new KommaException(
+					throw new AccessDeniedException(
 							"Modifying access constraint of the resource " + o
 									+ " has been denied.");
 				}
@@ -611,7 +610,7 @@ public class SecureDataManager extends DelegatingDataManager {
 		List<URI> agents = SecurityUtil.getAgents();
 		boolean restrictedMode = false;
 		if (contexts.length == 0) {
-			throw new KommaException(
+			throw new AccessDeniedException(
 					"Writing to the default context has been denied.");
 		}
 		for (IReference ctx : contexts) {
@@ -620,7 +619,7 @@ public class SecureDataManager extends DelegatingDataManager {
 				restrictedMode |= ENILINKACL.MODE_WRITERESTRICTED
 						.equals(actualMode);
 			} else {
-				throw new KommaException("Accessing the context " + ctx
+				throw new AccessDeniedException("Accessing the context " + ctx
 						+ " has been denied.");
 			}
 		}
@@ -646,7 +645,7 @@ public class SecureDataManager extends DelegatingDataManager {
 			}
 		}
 		if (accessibleCtxs.isEmpty() && contexts.length > 0) {
-			throw new KommaException(
+			throw new AccessDeniedException(
 					"Reading without a dataset has been denied.");
 		}
 		return accessibleCtxs.toArray(new IReference[accessibleCtxs.size()]);
