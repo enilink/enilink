@@ -325,6 +325,34 @@ class LDPHelperTest {
     assertTrue(attachedKeys(containerUri).contains(key))
   }
 
+  /** Removing a file attached to the model itself keeps it while a resource refers to it as its content. */
+  @Test
+  def detachingKeepsContentOfResource(): Unit = {
+    val data = "content and attached directly"
+    val key = Globals.fileStore.vend.store(data.getBytes(StandardCharsets.UTF_8))
+    val url = postBinary(data, "content.txt")
+    def inModel(f: IModel => Unit): Unit = {
+      val uow = modelSet.getUnitOfWork
+      uow.begin()
+      try {
+        val model = modelSet.getModel(containerUri, false)
+        val tx = model.getManager.getTransaction
+        tx.begin()
+        f(model)
+        tx.commit()
+      } finally {
+        uow.end()
+      }
+    }
+    inModel(Attachments.attach(_, key, "text/plain", "direct.txt", data.length, directly = true))
+    inModel(Attachments.detach(_, key))
+    assertTrue(attachedKeys(containerUri).contains(key))
+    assertEquals(data, body(get(url)))
+    // the record is removed together with the last reference
+    delete(url)
+    assertFalse(attachedKeys(containerUri).contains(key))
+  }
+
   @Test
   def slugIsDecodedForTitleAndUri(): Unit = {
     val resp = send("POST", "http://foo.com/rdf/", "slug content", Map("Slug" -> List("Bericht%20%C3%BCber%20Q3.pdf")))
