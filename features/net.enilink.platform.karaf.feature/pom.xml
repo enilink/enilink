@@ -71,6 +71,12 @@
 			<artifactId>net.enilink.bundles.aopalliance</artifactId>
 			<version>1.0</version>
 		</dependency>
+		<!-- provided by pax-logging in Karaf; the plain slf4j-api bundle cannot resolve there -->
+		<dependency>
+			<groupId>org.slf4j</groupId>
+			<artifactId>slf4j-api</artifactId>
+			<scope>provided</scope>
+		</dependency>
 
 		<!-- dependencies for file upload and Jakarta servlet support -->
 		<dependency>
