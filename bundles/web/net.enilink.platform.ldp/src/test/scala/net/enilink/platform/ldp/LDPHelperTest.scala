@@ -325,6 +325,46 @@ class LDPHelperTest {
     assertTrue(attachedKeys(containerUri).contains(key))
   }
 
+  /**
+   * Files attached to an imported model can only be accessed through that model, since their proofs are bound to it.
+   * `accessibleThrough` finds it, e.g. for the download URLs of the `Files` snippet.
+   */
+  @Test
+  def filesOfImportedModelsAreAccessibleThroughThem(): Unit = {
+    val importing = URIs.createURI("urn:test:importing")
+    val imported = URIs.createURI("urn:test:imported")
+    val ownKey = Globals.fileStore.vend.store("in the importing model".getBytes(StandardCharsets.UTF_8))
+    val importedKey = Globals.fileStore.vend.store("in the imported model".getBytes(StandardCharsets.UTF_8))
+    val unattachedKey = Globals.fileStore.vend.store("attached nowhere".getBytes(StandardCharsets.UTF_8))
+    def blob(key: String) = URIs.createURI("blobs:" + key)
+    val uow = modelSet.getUnitOfWork
+    uow.begin()
+    try {
+      def attachTo(model: IModel, key: String): Unit = {
+        val tx = model.getManager.getTransaction
+        tx.begin()
+        Attachments.attach(model, key, "text/plain", key, 1, directly = true)
+        tx.commit()
+      }
+      val b = modelSet.createModel(imported)
+      b.setLoaded(true)
+      attachTo(b, importedKey)
+      val a = modelSet.createModel(importing)
+      a.setLoaded(true)
+      a.addImport(imported, "imported")
+      attachTo(a, ownKey)
+
+      assertFalse(Attachments.isAttached(a, blob(importedKey)))
+      assertEquals(Some(imported), Attachments.accessibleThrough(a, blob(importedKey)).map(_.getURI))
+      assertEquals(Some(importing), Attachments.accessibleThrough(a, blob(ownKey)).map(_.getURI))
+      assertEquals(None, Attachments.accessibleThrough(a, blob(unattachedKey)))
+      // imports don't work the other way round
+      assertEquals(None, Attachments.accessibleThrough(b, blob(ownKey)))
+    } finally {
+      uow.end()
+    }
+  }
+
   /** Removing a file attached to the model itself keeps it while a resource refers to it as its content. */
   @Test
   def detachingKeepsContentOfResource(): Unit = {

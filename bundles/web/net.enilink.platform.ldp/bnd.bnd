@@ -4,3 +4,4 @@ Import-Package: org.parboiled.transform,org.parboiled.matchers,org.parboiled.com
 Service-Component: OSGI-INF/*.xml
 -exportcontents: net.enilink.platform.ldp.*
 Lift-Module: net.enilink.platform.ldp.LiftModule
+Lift-Packages: net.enilink.platform.ldp

@@ -1,7 +1,8 @@
 package net.enilink.platform.ldp
 
 import net.enilink.komma.core.*
-import net.enilink.komma.model.IModel
+import net.enilink.komma.model.{IModel, IModelSet}
+import net.enilink.platform.core.security.ISecureModelSet
 import net.enilink.platform.core.blobs.FileStore
 import net.enilink.platform.lift.util.Globals
 import net.enilink.vocab.rdf.RDF
@@ -78,6 +79,28 @@ object Attachments {
           case _ => false
         }
       }
+  }
+
+  /**
+   * The model through which a blob that is visible in `model` can be accessed. That is the model itself if the blob
+   * is attached to it, otherwise the first of its imports (in the order of their IRIs) that the blob is attached to
+   * and that the current user can read. Records of imported models are visible in the importing model, but their
+   * proofs are bound to the imported model, so they only grant access through it.
+   */
+  def accessibleThrough(model: IModel, blob: IReference): Option[IModel] =
+    if (isAttached(model, blob)) Some(model)
+    else {
+      val modelSet = model.getModelSet
+      model.getImportsClosure.asScala.toList.filter(_ != model.getURI).sortBy(_.toString).iterator
+        .filter(isReadable(modelSet, _))
+        .flatMap(uri => Option(modelSet.getModel(uri, false)))
+        .find(isAttached(_, blob))
+    }
+
+  /** Same check as `NotAllowedModel` of the lift module. */
+  private def isReadable(modelSet: IModelSet, uri: URI): Boolean = modelSet match {
+    case sms: ISecureModelSet => sms.isReadableBy(uri, Globals.contextUser.vend)
+    case _ => true
   }
 
   /**

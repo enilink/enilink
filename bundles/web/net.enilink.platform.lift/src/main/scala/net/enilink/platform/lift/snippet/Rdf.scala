@@ -61,32 +61,28 @@ class Rdf extends DispatchSnippet with RDFaTemplates {
 
   private def toManchester(target: Any) = new ManchesterSyntaxGenerator().generateText(target)
 
-  private def execMethod(target: Any, method: String) = {
-    def runMethod: PartialFunction[String, String] = {
-      case "model" => target match {
-        case o: IObject => o.getModel.toString
-        case _ => Globals.contextModel.vend map (_.toString) openOr ""
-      }
-      case "pname" => ModelUtil.getPName(target)
-      case "name" => target match {
-        case ref: IReference if ref.getURI != null => ref.getURI.localPart
-        case _ => String.valueOf(target)
-      }
-      case "ref" => String.valueOf(target)
-      case "!label" => toLabel(target, useLabelForVocab = true)
-      case "label" => toLabel(target)
-      case "manchester" => toManchester(target)
-      case "get-url" => target match {
-        case ref: IReference if ref.getURI != null && ref.getURI.scheme == "blobs" =>
-          // files are served in the context of the model that references them
-          val model = (target match {
-            case o: IObject => Full(o.getModel)
-            case _ => Globals.contextModel.vend
-          }).map(m => "?model=" + Helpers.urlEncode(m.getURI.toString)).openOr("")
-          S.contextPath + "/files/" + ref.getURI.opaquePart + model
-        case _ => String.valueOf(target)
-      }
+  /**
+   * Methods of this snippet that compute a text for the target. Subclasses may add their own methods, e.g.
+   * `net.enilink.platform.ldp.snippet.Files` for download URLs of files.
+   */
+  protected def methods(target: Any): PartialFunction[String, String] = {
+    case "model" => target match {
+      case o: IObject => o.getModel.toString
+      case _ => Globals.contextModel.vend map (_.toString) openOr ""
     }
+    case "pname" => ModelUtil.getPName(target)
+    case "name" => target match {
+      case ref: IReference if ref.getURI != null => ref.getURI.localPart
+      case _ => String.valueOf(target)
+    }
+    case "ref" => String.valueOf(target)
+    case "!label" => toLabel(target, useLabelForVocab = true)
+    case "label" => toLabel(target)
+    case "manchester" => toManchester(target)
+  }
+
+  protected def execMethod(target: Any, method: String): NodeSeq => NodeSeq = {
+    val runMethod = methods(target)
     (ns: NodeSeq) =>
       ns flatMap { n =>
         S.currentAttr("to") match {
