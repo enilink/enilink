@@ -80,6 +80,12 @@ public abstract class SecureModelSetSupport implements IModelSet.Internal, ISecu
 				notifications.stream().forEach(notification -> {
 					IStatementNotification stmtNotification = (IStatementNotification) notification;
 					if (properties.contains(stmtNotification.getPredicate())) {
+						if (WEBACL.PROPERTY_OWNER.equals(stmtNotification.getPredicate())) {
+							// the meta data manager keeps its beans, hence the owner of the bean that is used
+							// by isReadableBy and writeModeFor must be refreshed explicitly
+							getMetaDataManager().findRestricted(stmtNotification.getSubject(), ISecureEntity.class)
+									.refresh();
+						}
 						// refresh cached properties of this model set
 						getMetaDataManager().refresh(getBehaviourDelegate());
 					}

@@ -2,17 +2,24 @@ package net.enilink.platform.web.rest
 
 import net.enilink.komma.core.{KommaException, URI, URIs}
 import net.enilink.komma.model.{IModel, ModelPlugin}
+import net.enilink.platform.core.security.ModelAcl.ModelAclException
+import net.enilink.platform.core.security.{ISecureModelSet, ModelAcl, SecurityUtil}
 import net.enilink.platform.lift.rest.CorsHelper
 import net.enilink.platform.lift.util.{Globals, ModelAccess, NotAllowedModel}
+import net.enilink.vocab.acl.WEBACL
+import net.enilink.vocab.foaf.FOAF
 import net.liftweb.common.Box.{box2Option, option2Box}
 import net.liftweb.common.{Box, Empty, Failure, Full}
 import net.liftweb.http.rest.RestHelper
-import net.liftweb.http.{ContentType, LiftResponse, OutputStreamResponse, Req, S}
+import net.liftweb.http.{ContentType, InMemoryResponse, LiftResponse, MethodNotAllowedResponse, OutputStreamResponse, Req, S}
+import net.liftweb.util.Helpers.urlEncode
 import org.eclipse.core.runtime.content.{IContentDescription, IContentType}
 import org.eclipse.core.runtime.{Platform, QualifiedName}
+import org.eclipse.rdf4j.rio.{RDFFormat, RDFParseException, Rio}
 
-import java.io.{IOException, InputStream, OutputStream}
+import java.io.{ByteArrayOutputStream, IOException, InputStream, OutputStream}
 import scala.jdk.CollectionConverters._
+import scala.jdk.OptionConverters._
 import scala.util.matching.Regex
 
 class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper with CorsHelper {
@@ -118,7 +125,7 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
 
           val typeName = cd.getProperty(mimeTypeProp)
           Full(OutputStreamResponse(func, -1,
-            ("Content-Type", typeName.toString  + "; charset=utf-8") :: responseHeaders,
+            ("Content-Type", typeName.toString  + "; charset=utf-8") :: aclHeaders(r, model) ::: responseHeaders,
             responseCookies, 200))
         case _ => Full(UnsupportedMediaTypeResponse())
       }
@@ -180,8 +187,125 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
 
   def validModel(modelName: List[String]): Boolean = modelName.nonEmpty && modelName != List("index") || S.param("model").isDefined
 
+  /*
+   * ACL resources of models, similar to Solid's Web Access Control.
+   *
+   * The ACL resource of a model is addressed by the URL of the model with the parameter "acl", e.g.
+   * /models/foo?acl or /models?model=<uri>&acl, and announced by a Link header with rel="acl".
+   */
+
+  /** Tests if the request targets the ACL resource of a model. */
+  def isAclRequest(r: Req): Boolean = r.params.contains("acl") ||
+    // the parameters may not include the query string if the request has a body
+    r.request.queryString.exists(_.split('&').exists(_.takeWhile(_ != '=') == "acl"))
+
+  /** The URL of the ACL resource for the model of the request. */
+  def aclUrl(r: Req): String = {
+    val base = r.hostAndPath + r.uri
+    S.param("model") match {
+      case Full(model) if model.nonEmpty => base + "?model=" + urlEncode(model) + "&acl"
+      case _ => base + "?acl"
+    }
+  }
+
+  /** The agents of the current user, see [[SecurityUtil.getAgents]]. */
+  protected def currentAgents: java.util.List[URI] = SecurityUtil.getAgents(Globals.contextUser.vend.getURI)
+
+  /** Link and WAC-Allow headers for a model of a secure model set. */
+  def aclHeaders(r: Req, model: IModel): List[(String, String)] = model.getModelSet match {
+    case ms: ISecureModelSet =>
+      def modes(agents: java.util.List[URI]) = ModelAcl.accessModes(ms, model.getURI, agents).asScala.mkString(" ")
+      List(
+        "Link" -> s"""<${aclUrl(r)}>; rel="acl"""",
+        "WAC-Allow" -> s"""user="${modes(currentAgents)}", public="${modes(java.util.List.of(SecurityUtil.UNKNOWN_USER))}"""",
+        "Access-Control-Expose-Headers" -> "Link, WAC-Allow")
+    case _ => Nil
+  }
+
+  protected def textResponse(code: Int, msg: String): LiftResponse =
+    InMemoryResponse(msg.getBytes("UTF-8"), ("Content-Type" -> "text/plain; charset=utf-8") :: responseHeaders,
+      responseCookies, code)
+
+  /**
+   * Runs `f` if the current user has control access to the model. Models that the user can't read are answered like
+   * missing ones. Models of model sets without ACLs have no ACL resource.
+   */
+  protected def withAclControl(r: Req, modelUri: URI)(f: (IModel, ModelAcl) => LiftResponse): Box[LiftResponse] =
+    getModel(modelUri).dmap(Full(missing(r, modelUri)): Box[LiftResponse]) {
+      case model@NotAllowedModel(_) => Full(denied(r, model.getURI))
+      case model => model.getModelSet match {
+        case ms: ISecureModelSet =>
+          if (ModelAcl.isControlledBy(ms, model.getURI, currentAgents)) Full(f(model, new ModelAcl(ms, model.getURI)))
+          else Full(ForbiddenResponse(s"Control access to model ${model.getURI} is required."))
+        case _ => Full(textResponse(404, s"Model $modelUri has no ACL resource."))
+      }
+    }
+
+  /** The RDF format for an ACL response, Turtle by default. */
+  protected def aclResponseFormat(r: Req): Option[RDFFormat] = getResponseContentType(r) match {
+    case Some(ct) => Rio.getWriterFormatForMIMEType(String.valueOf(ct.getDefaultDescription.getProperty(mimeTypeProp))).toScala
+    case None if r.weightedAccept.isEmpty || r.acceptsStarStar => Some(RDFFormat.TURTLE)
+    case None => None
+  }
+
+  def serveAcl(r: Req, modelUri: URI): Box[LiftResponse] = withAclControl(r, modelUri) { (model, acl) =>
+    aclResponseFormat(r) match {
+      case Some(format) =>
+        val rdf = RdfConversions.toRdf4j(acl.read())
+        rdf.setNamespace("acl", WEBACL.NAMESPACE)
+        rdf.setNamespace("foaf", FOAF.NAMESPACE)
+        val out = new ByteArrayOutputStream
+        Rio.write(rdf, out, format)
+        InMemoryResponse(out.toByteArray,
+          ("Content-Type" -> (format.getDefaultMIMEType + "; charset=utf-8")) :: aclHeaders(r, model) ::: responseHeaders,
+          responseCookies, 200)
+      case None => UnsupportedMediaTypeResponse()
+    }
+  }
+
+  def replaceAcl(r: Req, modelUri: URI): Box[LiftResponse] = withAclControl(r, modelUri) { (model, acl) =>
+    val format = getRequestContentType(r).toOption
+      .flatMap(ct => Rio.getParserFormatForMIMEType(String.valueOf(ct.getDefaultDescription.getProperty(mimeTypeProp))).toScala)
+    (format, r.rawInputStream) match {
+      case (Some(format), Full(in)) =>
+        try {
+          // relative IRIs like <> refer to the model
+          val graph = RdfConversions.fromRdf4j(Rio.parse(in, model.getURI.toString, format))
+          updateAcl(acl.replace(graph, currentAgents))
+        } catch {
+          case e: RDFParseException => BadRequestResponse(e.getMessage)
+        } finally {
+          in.close()
+        }
+      case (None, _) => UnsupportedMediaTypeResponse()
+      case _ => BadRequestResponse("The ACL document is missing.")
+    }
+  }
+
+  def deleteAcl(r: Req, modelUri: URI): Box[LiftResponse] = withAclControl(r, modelUri) { (_, acl) =>
+    updateAcl(acl.clear(currentAgents))
+  }
+
+  protected def updateAcl(update: => Unit): LiftResponse = try {
+    update
+    OkResponse()
+  } catch {
+    case e: ModelAclException => e.getReason match {
+      case ModelAclException.Reason.INVALID => BadRequestResponse(e.getMessage)
+      case ModelAclException.Reason.FORBIDDEN => ForbiddenResponse(e.getMessage)
+      case ModelAclException.Reason.CONFLICT => textResponse(409, e.getMessage)
+    }
+  }
+
   serve {
     case ("vocab" | "models") :: _ Options _ => OkResponse()
+    case ("vocab" | "models") :: modelName Get req if isAclRequest(req) && validModel(modelName) =>
+      serveAcl(req, getModelUri(req))
+    case ("vocab" | "models") :: modelName Put req if isAclRequest(req) && validModel(modelName) =>
+      replaceAcl(req, getModelUri(req))
+    case ("vocab" | "models") :: modelName Delete req if isAclRequest(req) && validModel(modelName) =>
+      deleteAcl(req, getModelUri(req))
+    case ("vocab" | "models") :: _ Post req if isAclRequest(req) => MethodNotAllowedResponse()
     case ("vocab" | "models") :: modelName Get req if validModel(modelName) =>
       S.param("query") match {
         case Full(sparql) => sparqlRest.flatMap(_.queryModel(sparql, getModelUri(req), req))
