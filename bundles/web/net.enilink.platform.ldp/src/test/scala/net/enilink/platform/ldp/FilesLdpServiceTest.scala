@@ -311,7 +311,7 @@ class FilesLdpServiceTest {
 
   @Test
   def putRejectsInvalidKeys(): Unit = {
-    assertEquals(400, code(put("not-a-key", "x")))
+    // segments that aren't keys are names of files, see the tests for named files
     assertEquals(400, code(put("sha1-" + "0" * 40, "x")))
   }
 
@@ -405,5 +405,172 @@ class FilesLdpServiceTest {
     assertTrue(header(download, "Content-Disposition").exists(_.contains("real.txt")),
       header(download, "Content-Disposition").toString)
     assertTrue(AttachmentProof.verify(Globals.fileStore.vend, modelUri, key, proofOf(key, modelUri)))
+  }
+
+  // ---- named files ----
+
+  def putNamed(rawName: String, data: String, hdrs: Map[String, List[String]] = Map.empty, m: URI = modelUri,
+               user: URI = alice, ct: String = "text/plain"): Box[BasicResponse] =
+    request("PUT", baseUrl + "/" + rawName, model(m), hdrs, data.getBytes(StandardCharsets.UTF_8), ct, user)
+
+  def getNamed(rawName: String, hdrs: Map[String, List[String]] = Map.empty, m: URI = modelUri,
+               user: URI = alice): Box[BasicResponse] =
+    request("GET", baseUrl + "/" + rawName, model(m), hdrs, user = user)
+
+  def namedUrl(rawName: String, m: URI = modelUri) = s"$baseUrl/$rawName?model=${urlEncode(m.toString)}"
+
+  def keyUrl(key: String, m: URI = modelUri) = s"$baseUrl/$key?model=${urlEncode(m.toString)}"
+
+  def quoted(key: String) = "\"" + key + "\""
+
+  @Test
+  def putCreatesAndReplacesNamedFile(): Unit = {
+    val v1 = sha256Key("restart v1")
+    val created = putNamed("restart.txt", "restart v1")
+    assertEquals(201, code(created), text(created))
+    assertEquals(List(namedUrl("restart.txt")), header(created, "Location"))
+    assertEquals(List(quoted(v1)), header(created, "ETag"))
+    assertEquals(List(keyUrl(v1)), header(created, "Content-Location"))
+
+    val first = getNamed("restart.txt")
+    assertEquals("restart v1", text(first))
+    assertEquals(200, code(first))
+    assertEquals(List(quoted(v1)), header(first, "ETag"))
+    assertEquals(List(keyUrl(v1)), header(first, "Content-Location"))
+    assertTrue(header(first, "Content-Disposition").exists(_.contains("restart.txt")), header(first, "Content-Disposition").toString)
+    assertTrue(header(first, "Content-Type").exists(_.startsWith("text/plain")), header(first, "Content-Type").toString)
+
+    val v2 = sha256Key("restart v2")
+    val replaced = putNamed("restart.txt", "restart v2")
+    assertEquals(200, code(replaced), text(replaced))
+    assertTrue(header(replaced, "Location").isEmpty)
+    assertEquals(List(quoted(v2)), header(replaced, "ETag"))
+    assertEquals("restart v2", text(getNamed("restart.txt")))
+
+    // the previous content isn't referred to anymore
+    assertFalse(attached(v1))
+    assertEquals(404, code(request("GET", baseUrl + "/" + v1, model())))
+    assertTrue(attached(v2))
+    assertEquals(304, code(getNamed("restart.txt", Map("If-None-Match" -> List(quoted(v2))))))
+  }
+
+  @Test
+  def previousContentStaysAttachedIfReferredToOtherwise(): Unit = {
+    val shared = sha256Key("shared by names")
+    assertEquals(201, code(putNamed("first.txt", "shared by names")))
+    assertEquals(201, code(putNamed("second.txt", "shared by names")))
+    assertEquals(200, code(putNamed("first.txt", "first only")))
+    assertTrue(attached(shared))
+    assertEquals("shared by names", text(getNamed("second.txt")))
+    val key = request("GET", baseUrl + "/" + shared, model())
+    assertEquals("shared by names", text(key))
+  }
+
+  @Test
+  def filesAttachedDirectlyStayAttachedWhenNamedFilesChange(): Unit = {
+    val uploaded = post("uploaded on its own", "own.txt")
+    assertEquals(201, code(uploaded), text(uploaded))
+    val key = keyOf(header(uploaded, "Location").head)
+
+    // a named file shares the content, then gets other content and is finally deleted
+    assertEquals(201, code(putNamed("shares.txt", "uploaded on its own")))
+    assertEquals(200, code(putNamed("shares.txt", "other content")))
+    assertTrue(attached(key))
+    assertEquals("uploaded on its own", text(request("GET", baseUrl + "/" + key, model())))
+
+    assertEquals(200, code(putNamed("shares.txt", "uploaded on its own")))
+    assertEquals(204, code(request("DELETE", baseUrl + "/shares.txt", model())))
+    assertTrue(attached(key))
+    assertEquals("uploaded on its own", text(request("GET", baseUrl + "/" + key, model())))
+  }
+
+  @Test
+  def conditionalPuts(): Unit = {
+    val key = sha256Key("conditional v1")
+    assertEquals(412, code(putNamed("conditional.txt", "x", Map("If-Match" -> List("*")))))
+    assertEquals(201, code(putNamed("conditional.txt", "conditional v1", Map("If-None-Match" -> List("*")))))
+    assertEquals(412, code(putNamed("conditional.txt", "x", Map("If-None-Match" -> List("*")))))
+    assertEquals(412, code(putNamed("conditional.txt", "x", Map("If-Match" -> List(quoted(sha256Key("other")))))))
+    assertEquals(200, code(putNamed("conditional.txt", "conditional v2", Map("If-Match" -> List(quoted(key))))))
+    assertEquals("conditional v2", text(getNamed("conditional.txt")))
+    // a failed precondition doesn't change the file
+    assertEquals(412, code(putNamed("conditional.txt", "x", Map("If-Match" -> List(quoted(key))))))
+    assertEquals("conditional v2", text(getNamed("conditional.txt")))
+  }
+
+  @Test
+  def contentDigestIsVerified(): Unit = {
+    val wrong = java.util.Base64.getEncoder.encodeToString(MessageDigest.getInstance("SHA-256").digest("other".getBytes))
+    val resp = putNamed("digest.txt", "digest content", Map("Content-Digest" -> List(s"sha-256=:$wrong:")))
+    assertEquals(422, code(resp), text(resp))
+    assertEquals(404, code(getNamed("digest.txt")))
+  }
+
+  @Test
+  def deleteRemovesNamedFile(): Unit = {
+    val key = sha256Key("delete me by name")
+    assertEquals(201, code(putNamed("delete-me.txt", "delete me by name")))
+    assertEquals(412, code(request("DELETE", baseUrl + "/delete-me.txt", model(), Map("If-Match" -> List(quoted("x"))))))
+    assertEquals(204, code(request("DELETE", baseUrl + "/delete-me.txt", model())))
+    assertEquals(404, code(getNamed("delete-me.txt")))
+    assertEquals(404, code(request("DELETE", baseUrl + "/delete-me.txt", model())))
+    assertFalse(attached(key))
+    assertTrue(Globals.fileStore.vend.exists(key))
+  }
+
+  @Test
+  def namesWithSpecialCharacters(): Unit = {
+    val raw = "Bericht%20%C3%BCber%20Q3.pdf"
+    val resp = putNamed(raw, "report", ct = "application/pdf")
+    assertEquals(201, code(resp), text(resp))
+    assertEquals(List(namedUrl(raw)), header(resp, "Location"))
+    // the decomposed form addresses the same file
+    val download = getNamed("Bericht%20u%CC%88ber%20Q3.pdf")
+    assertEquals("report", text(download))
+    assertTrue(header(download, "Content-Disposition").exists(_.contains("filename*=UTF-8''Bericht%20%C3%BCber%20Q3.pdf")),
+      header(download, "Content-Disposition").toString)
+    // + is a plus sign, not a space
+    assertEquals(201, code(putNamed("a+b.txt", "plus")))
+    assertEquals(404, code(getNamed("a%20b.txt")))
+    assertEquals("plus", text(getNamed("a%2Bb.txt")))
+  }
+
+  @Test
+  def invalidNamesAreRejected(): Unit = {
+    for (raw <- List("a%2Fb", "%2E%2E", "%FF")) {
+      val resp = putNamed(raw, "x")
+      assertEquals(400, code(resp), raw + ": " + text(resp))
+      assertEquals(List("application/problem+json"), header(resp, "Content-Type"))
+    }
+    assertEquals(405, code(request("POST", baseUrl + "/posted.txt", model(), data = "x".getBytes, ct = "text/plain")))
+  }
+
+  @Test
+  def namedFilesNeedAttachedContent(): Unit = {
+    // content attached to another model, and a named file that refers to it, written by other means
+    val key = keyOf(header(post("foreign for names", m = otherModelUri), "Location").head)
+    val resource = NamedFiles.iri(modelUri, "forged.txt")
+    write(modelUri,
+      new Statement(resource, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
+      new Statement(resource, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, URIs.createURI("blobs:" + key)))
+    val resp = getNamed("forged.txt")
+    assertEquals(404, code(resp), text(resp))
+    assertFalse(text(resp).contains("foreign for names"))
+  }
+
+  @Test
+  def containerListsNamedFiles(): Unit = {
+    val key = sha256Key("listed by name")
+    assertEquals(201, code(putNamed("listed%20name.txt", "listed by name")))
+    val content = text(request("GET", baseUrl, model(), Map("Accept" -> List("text/turtle"))))
+    assertTrue(content.contains(s"<$baseUrl/listed%20name.txt?model="), content)
+    assertTrue(content.contains("#files/listed%20name.txt>"), content)
+    assertTrue(content.contains(s"blobs:$key"), content)
+  }
+
+  @Test
+  def multipartBodiesAreRejectedForNames(): Unit = {
+    val resp = putNamed("form.txt", "a=b", ct = "application/x-www-form-urlencoded")
+    assertEquals(415, code(resp), text(resp))
   }
 }
