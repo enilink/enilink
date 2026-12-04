@@ -2,6 +2,7 @@ package net.enilink.platform.ldp
 
 import net.enilink.komma.core.*
 import net.enilink.komma.model.IModel
+import net.enilink.platform.core.blobs.FileStore
 import net.enilink.platform.lift.rest.FileService
 import net.enilink.platform.lift.rest.FileService.{FileMeta, ProblemException, Upload}
 import net.enilink.platform.lift.util.{Globals, ModelAccess}
@@ -26,7 +27,14 @@ import scala.jdk.CollectionConverters.*
  *                                           (write access to M)
  * DELETE           /files/{key}?model=M     remove the attachment from M, the content stays in the file store
  *                                           until it is cleaned up (write access to M)
+ * GET, HEAD        /files/{name}?model=M    current content of a named file (read access to M)
+ * PUT              /files/{name}?model=M    store the raw body, attach it to M and point the name at it
+ *                                           (write access to M)
+ * DELETE           /files/{name}?model=M    remove the named file (write access to M)
  * }}}
+ *
+ * A segment after `/files/` that is a valid key of the file store is a key, every other segment is the
+ * percent-encoded name of a file, see [[NamedFiles]].
  *
  * Every request except OPTIONS needs the `model` parameter: access to a file is granted through the
  * ACLs of a model that references it, never through the file itself, since identical content is stored
@@ -41,21 +49,27 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
   val CONTAINER_ALLOW = "OPTIONS, HEAD, GET, POST"
   val FILE_ALLOW = "OPTIONS, HEAD, GET, PUT, DELETE"
 
-  private def isContainerPath(path: List[String]): Boolean = path match {
+  // the whole path is used since Lift's path drops the suffix of the last segment, e.g. ".txt"
+  private def isContainerPath(req: Req): Boolean = req.path.wholePath match {
     case PREFIX :: Nil | PREFIX :: "index" :: Nil => true
     case _ => false
   }
 
+  /** The key or the raw, still percent-encoded name of a file. */
   private object FilePath {
-    def unapply(path: List[String]): Option[String] = path match {
-      case PREFIX :: key :: Nil if key != "index" => Some(key)
+    def unapply(req: Req): Option[Either[String, String]] = req.path.wholePath match {
+      case PREFIX :: segment :: Nil if segment != "index" =>
+        if (FileStore.isValidKey(segment)) Some(Left(segment))
+        // Lift decodes "+" as space and "%2F" as slash, so names are decoded from the raw URI
+        else Some(Right(req.request.uri.substring(req.request.uri.lastIndexOf('/') + 1)))
       case _ => None
     }
   }
 
   serve {
-    case req@Req(path, _, _) if isContainerPath(path) => () => Full(container(req))
-    case req@Req(FilePath(key), _, _) => () => Full(file(key, req))
+    case req if isContainerPath(req) => () => Full(container(req))
+    case req@FilePath(Left(key)) => () => Full(file(key, req))
+    case req@FilePath(Right(rawName)) => () => Full(named(rawName, req))
   }
 
   // ---- container ----
@@ -74,6 +88,12 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
     content += new Statement(self, RDF.PROPERTY_TYPE, LDP.TYPE_BASICCONTAINER)
     content.describe(self, model.getURI)
     if (includeContainment(req)) {
+      NamedFiles.list(model).foreach { f =>
+        val member = namedUrl(req, f.name, model.getURI)
+        content += new Statement(self, LDP.PROPERTY_CONTAINS, member)
+        content += new Statement(member, FOAF_PRIMARY_TOPIC, f.resource)
+        content ++= describe(model, f.resource)
+      }
       attachments(model).foreach { blob =>
         val member = fileUrl(req, blob.getURI.opaquePart, model.getURI)
         content += new Statement(self, LDP.PROPERTY_CONTAINS, member)
@@ -145,6 +165,86 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
       detach(model, key)
       InMemoryResponse(Array(), FileService.responseHeaders, FileService.responseCookies, 204)
     }
+
+  // ---- named files ----
+
+  protected def named(rawName: String, req: Req): LiftResponse = FileService.handleErrors {
+    val t = req.requestType
+    if (t.options_?) options(FILE_ALLOW)
+    else if (!(t.head_? || t.get_? || t.put_? || t.delete_?)) methodNotAllowed(FILE_ALLOW)
+    else NamedFiles.parseName(rawName) match {
+      case Left(msg) => FileService.problem(400, "Invalid name", msg)
+      case Right(name) =>
+        if (t.head_? || t.get_?) withModel(req, write = false)(getNamed(name, req, _))
+        else if (t.put_?) FileService.requireUploadPermission(withModel(req, write = true)(putNamed(name, req, _)))
+        else withModel(req, write = true)(deleteNamed(name, req, _))
+    }
+  }
+
+  /** Serves the current content of a named file, with its key as ETag and its key URL as Content-Location. */
+  protected def getNamed(name: String, req: Req, model: IModel): LiftResponse =
+    NamedFiles.get(model, name).flatMap(_.key) match {
+      case Some(key) =>
+        val meta = attachment(model, key).getOrElse(FileMeta(null, name)).copy(fileName = name)
+        val links = linkHeader(List(LDP.TYPE_NONRDFSOURCE, LDP.TYPE_RESOURCE).sortBy(_.toString))
+        val up = s"""<${containerUrl(req, model.getURI)}>; rel="up""""
+        FileService.serveFile(key, req, req.requestType.head_?, meta,
+          extraHeaders = addLink(links, up) :+ ("Content-Location" -> fileUrl(req, key, model.getURI).toString))
+      case None => namedNotFound(name)
+    }
+
+  /**
+   * Stores the raw body, attaches it to the model and points the name at it. Responds with `201 Created` if the
+   * named file was created, else with `200 OK`.
+   */
+  protected def putNamed(name: String, req: Req, model: IModel): LiftResponse = {
+    checkPreconditions(req, model, name)
+    val upload = FileService.storeBody(req, name)
+    val created = inTransaction(model, s"You may not change files of model ${model.getURI}.") {
+      // checked again, since the file may have changed while the body was stored
+      checkPreconditions(req, model, name)
+      NamedFiles.put(model, name, upload.key, upload.contentType, upload.size)
+    }
+    val url = namedUrl(req, name, model.getURI).toString
+    val headers = ("ETag" -> etag(upload.key)) :: ("Content-Location" -> fileUrl(req, upload.key, model.getURI).toString) ::
+      (if (created) List("Location" -> url) else Nil) ::: FileService.responseHeaders
+    JsonResponse(upload.toJson(url), headers, FileService.responseCookies, if (created) 201 else 200)
+  }
+
+  /** Removes a named file. Responds with `204 No Content` or `404` if it doesn't exist. */
+  protected def deleteNamed(name: String, req: Req, model: IModel): LiftResponse =
+    if (!NamedFiles.exists(model, name)) namedNotFound(name)
+    else {
+      inTransaction(model, s"You may not change files of model ${model.getURI}.") {
+        checkPreconditions(req, model, name)
+        NamedFiles.delete(model, name)
+      }
+      InMemoryResponse(Array(), FileService.responseHeaders, FileService.responseCookies, 204)
+    }
+
+  /**
+   * Checks `If-Match` and `If-None-Match` against the key of the current content (RFC 9110). A named file whose
+   * content isn't attached to the model counts as missing.
+   */
+  private def checkPreconditions(req: Req, model: IModel, name: String): Unit = {
+    val current = NamedFiles.get(model, name).flatMap(_.key).map(etag)
+    def tags(header: String) = header.split(",").iterator.map(_.trim).toList
+    val ifMatch = req.header("If-Match").toOption.forall { h =>
+      current.exists(c => tags(h).exists(t => t == "*" || t == c)) // strong comparison
+    }
+    val ifNoneMatch = req.header("If-None-Match").toOption.forall { h =>
+      current.forall(c => !tags(h).exists(t => t == "*" || t.stripPrefix("W/") == c)) // weak comparison
+    }
+    if (!ifMatch || !ifNoneMatch) {
+      throw new ProblemException(412, "Precondition failed",
+        current.fold(s"File '$name' doesn't exist.")(c => s"File '$name' has the ETag $c."))
+    }
+  }
+
+  private def etag(key: String) = "\"" + key + "\""
+
+  private def namedNotFound(name: String): LiftResponse =
+    FileService.problem(404, "Not found", s"File '$name' does not exist.")
 
   // ---- attachments ----
 
@@ -241,6 +341,9 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
 
   protected def containerUrl(req: Req, model: URI): URI =
     URIs.createURI(s"${req.hostAndPath}/$PREFIX?model=${urlEncode(model.toString)}")
+
+  protected def namedUrl(req: Req, name: String, model: URI): URI =
+    URIs.createURI(s"${req.hostAndPath}/$PREFIX/${NamedFiles.encode(name)}?model=${urlEncode(model.toString)}")
 
   protected def fileUrl(req: Req, key: String, model: URI): URI =
     URIs.createURI(s"${req.hostAndPath}/$PREFIX/$key?model=${urlEncode(model.toString)}")

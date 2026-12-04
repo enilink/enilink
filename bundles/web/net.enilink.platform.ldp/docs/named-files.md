@@ -1,6 +1,6 @@
 # Named files: `/files/{name}?model=M`
 
-Status: **proposal**, nothing is implemented yet. It builds on the file attachments of PR #40.
+Status: **implemented** in `NamedFiles` and `FilesLdpService`. It builds on the file attachments of PR #40.
 
 ## Motivation
 
@@ -34,6 +34,9 @@ except OPTIONS. Names are unique per model, not globally.
 2. Every other segment is a **name**.
 
 `index` stays reserved, because Lift maps `/files/` to `/files/index`.
+
+Names are decoded from the raw request URI, because Lift decodes `+` as a space (as in forms) and
+drops the suffix (`.txt`) from its parsed path.
 
 **Valid names:**
 
