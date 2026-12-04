@@ -2,16 +2,18 @@ package net.enilink.platform.ldp
 
 import net.enilink.komma.core.*
 import net.enilink.komma.model.{IModel, IModelSet}
-import net.enilink.platform.core.security.ISecureModelSet
+import net.enilink.platform.core.security.{ISecureModelSet, SecurityUtil}
 import net.enilink.platform.core.blobs.FileStore
 import net.enilink.platform.lift.util.Globals
 import net.enilink.vocab.acl.WEBACL
+import net.enilink.vocab.acl.{ENILINKACL, WEBACL}
 import net.enilink.vocab.rdf.RDF
 import net.enilink.vocab.xmlschema.XMLSCHEMA
 import net.liftweb.common.{Box, Empty}
 import net.liftweb.util.Helpers.tryo
 
 import java.time.Instant
+import javax.security.auth.Subject
 import scala.jdk.CollectionConverters.*
 
 /**
@@ -35,7 +37,12 @@ import scala.jdk.CollectionConverters.*
  * A record is kept as long as its blob is attached to the model itself, e.g. through `/files?model=…`, which is
  * recorded with `files:attachedTo`, or a statement of the model refers to the blob, like the `dcterms:identifier` of
  * resources whose content it is. The link points from the blob to the model, so that attaching a file only changes
- * statements about the blob, which matters for models whose ACLs restrict writes to certain resources.
+ * statements about the blob.
+ *
+ * In WriteRestricted mode, users may only change resources that they have an ACL for, which nobody has for the blob
+ * of new content. So a new record is written as the system user if the current user may write the model in that
+ * mode, and the user becomes its owner with `<blob> acl:owner <user>`, which lets them replace and detach the file
+ * later on. Records of others are still changed only with the user's own rights.
  */
 object Attachments {
   val DCTERMS_EXTENT: URI = DCTERMS.DCTERMS.appendSegment("extent")
@@ -136,8 +143,18 @@ object Attachments {
           .map(user => new Statement(blob, DCTERMS_CREATOR, user)).toList) ++
       (if (directly && !(existing && manager.hasMatchAsserted(blob, PROPERTY_ATTACHED_TO, model.getURI)))
         List(new Statement(blob, PROPERTY_ATTACHED_TO, model.getURI)) else Nil)
-    manager.add(stmts.asJava)
+    if (!existing && isWriteRestricted(model) && !manager.hasMatchAsserted(blob, null, null)) {
+      val owner = new Statement(blob, WEBACL.PROPERTY_OWNER, SecurityUtil.getUser)
+      Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () => manager.add((owner :: stmts).asJava))
+    } else manager.add(stmts.asJava)
     !existing
+  }
+
+  /** Tests if the current user, who must be known, may write the model only in WriteRestricted mode. */
+  private def isWriteRestricted(model: IModel): Boolean = model.getModelSet match {
+    case sms: ISecureModelSet => SecurityUtil.getUser != SecurityUtil.UNKNOWN_USER &&
+      SecurityUtil.writeModeFor(sms, model.getURI, SecurityUtil.getAgents) == ENILINKACL.MODE_WRITERESTRICTED
+    case _ => false
   }
 
   /**
