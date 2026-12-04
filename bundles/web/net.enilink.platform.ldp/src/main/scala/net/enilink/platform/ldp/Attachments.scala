@@ -19,6 +19,7 @@ import scala.jdk.CollectionConverters.*
  * the content itself, since identical content is stored only once and may be shared by models with different ACLs.
  * Each attachment is recorded in the model itself:
  * {{{
+ * <model> files:attachment <blobs:sha256-…> .
  * <blobs:sha256-…> a ldp:NonRDFSource ;
  *     dcterms:format "image/png" ; dcterms:title "diagram.png" ; dcterms:extent 48213 ;
  *     dcterms:created "…"^^xsd:dateTime ; dcterms:creator <user> ;
@@ -28,24 +29,24 @@ import scala.jdk.CollectionConverters.*
  * Content must be uploaded (or verified against a client-computed key) before it is attached, so knowing a key is
  * not enough to gain access to the content. Since users who can write a model may also add such records by other
  * means, e.g. with SPARQL, only records with a valid [[AttachmentProof]] count as attachments.
+ *
+ * A record is kept as long as a statement of the model refers to its blob: the `files:attachment` link of files that
+ * were attached to the model itself, e.g. through `/files?model=…`, or the `dcterms:identifier` of resources whose
+ * content it is.
  */
 object Attachments {
   val DCTERMS_EXTENT: URI = DCTERMS.DCTERMS.appendSegment("extent")
   val DCTERMS_CREATOR: URI = DCTERMS.DCTERMS.appendSegment("creator")
 
-  /**
-   * Marks a record of a file that was attached to the model itself, e.g. through `/files?model=…`, and not only as
-   * the content of a resource. Such records are kept when no resource refers to the content anymore.
-   */
-  val PROPERTY_ATTACHED_DIRECTLY: URI = URIs.createURI("http://enilink.net/vocab/files#attachedDirectly")
-  private val TRUE = new Literal("true", XMLSCHEMA.TYPE_BOOLEAN)
+  /** Links a model to a file that was attached to the model itself and not only as the content of a resource. */
+  val PROPERTY_ATTACHMENT: URI = URIs.createURI("http://enilink.net/vocab/files#attachment")
 
   /** Attachment properties that are replaced when a file is attached again. */
   private val replacedProperties = List(DCTERMS.DCTERMS_PROPERTY_FORMAT, DCTERMS.DCTERMS_PROPERTY_TITLE, DCTERMS_EXTENT)
 
   /** Properties of an attachment record, which are replaced if the record has no valid proof. */
   private val recordProperties = replacedProperties ++
-    List(DCTERMS.DCTERMS_PROPERTY_CREATED, DCTERMS_CREATOR, AttachmentProof.PROPERTY, PROPERTY_ATTACHED_DIRECTLY)
+    List(DCTERMS.DCTERMS_PROPERTY_CREATED, DCTERMS_CREATOR, AttachmentProof.PROPERTY)
 
   /** The URI of the blob with the given key, if the key is valid. */
   def blobUri(key: String): Box[URI] =
@@ -84,9 +85,8 @@ object Attachments {
    * without a valid proof is replaced. The changes are made as the current user and are therefore subject to the
    * model's ACLs. Callers should run this in a transaction.
    *
-   * @param directly `true` if the file is attached to the model itself, `false` if it is only the content of a
-   *                 resource and may be detached with [[detachUnreferenced]]. A file that was attached directly once
-   *                 stays so.
+   * @param directly `true` if the file is attached to the model itself, which is recorded with a `files:attachment`
+   *                 link from the model, `false` if it is only the content of a resource that refers to it
    * @return `true` if the file was newly attached, `false` if only its metadata was updated
    */
   def attach(model: IModel, key: String, contentType: String, fileName: String, size: Long,
@@ -109,20 +109,21 @@ object Attachments {
           new Literal(AttachmentProof.create(Globals.fileStore.vend, model.getURI, key)))) ++
         Option(Globals.contextUser.vend).filter(_ != Globals.UNKNOWN_USER)
           .map(user => new Statement(blob, DCTERMS_CREATOR, user)).toList) ++
-      (if (directly && !(existing && manager.hasMatchAsserted(blob, PROPERTY_ATTACHED_DIRECTLY, TRUE)))
-        List(new Statement(blob, PROPERTY_ATTACHED_DIRECTLY, TRUE)) else Nil)
+      (if (directly && !manager.hasMatchAsserted(model.getURI, PROPERTY_ATTACHMENT, blob))
+        List(new Statement(model.getURI, PROPERTY_ATTACHMENT, blob)) else Nil)
     manager.add(stmts.asJava)
     !existing
   }
 
   /**
-   * Removes the attachment record from the model. Other statements that refer to the blob are kept, but the
-   * file can't be accessed through this model anymore. The content stays in the file store, since other models
-   * may refer to it. Callers should run this in a transaction.
+   * Removes the `files:attachment` link of a file from the model, and its record if no resource of the model refers
+   * to the file as its content anymore. The content stays in the file store, since other models may refer to it.
+   * Callers should run this in a transaction.
    */
   def detach(model: IModel, key: String): Unit = {
     val blob = blobUri(key).openOrThrowException("only attached keys are detached")
-    model.getManager.remove(List(new StatementPattern(blob, null, null)).asJava)
+    model.getManager.remove(List(new StatementPattern(model.getURI, PROPERTY_ATTACHMENT, blob)).asJava)
+    detachUnreferenced(model, List(blob))
   }
 
   /** The blobs that a resource refers to as its content with `dcterms:identifier`. */
@@ -131,16 +132,15 @@ object Attachments {
       .map(_.getObject).collect { case r: IReference if keyOf(r).isDefined => r }.distinct
 
   /**
-   * Removes the attachment records of those blobs that no statement of the model refers to anymore, unless they
-   * were attached directly (see [[attach]]). Callers should run this in a transaction.
+   * Removes the attachment records of those blobs that no statement of the model refers to anymore. The files
+   * can't be accessed through this model afterwards. Callers should run this in a transaction.
    */
   def detachUnreferenced(model: IModel, blobs: Iterable[IReference]): Unit = {
     val manager = model.getManager
-    for (blob <- blobs; key <- keyOf(blob)
-         if manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE)
-         && !manager.hasMatchAsserted(blob, PROPERTY_ATTACHED_DIRECTLY, TRUE)
+    for (blob <- blobs
+         if keyOf(blob).isDefined && manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE)
          && !manager.hasMatchAsserted(null, null, blob)) {
-      detach(model, key)
+      manager.remove(List(new StatementPattern(blob, null, null)).asJava)
     }
   }
 }

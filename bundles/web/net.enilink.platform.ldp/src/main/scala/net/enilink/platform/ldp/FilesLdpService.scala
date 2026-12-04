@@ -139,7 +139,10 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
       if (created) 201 else 200)
   }
 
-  /** Removes the attachment from the model. Responds with `204 No Content` or `404` if it isn't attached. */
+  /**
+   * Removes the attachment from the model. Responds with `204 No Content` or `404` if it isn't attached. The file stays
+   * accessible through the model while a resource of the model refers to it as its content.
+   */
   protected def delete(key: String, model: IModel): LiftResponse =
     if (attachment(model, key).isEmpty) FileService.notFound(key)
     else {
@@ -175,7 +178,7 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
       Attachments.attach(model, upload.key, upload.contentType, upload.fileName, upload.size, directly = true)
     }
 
-  /** Removes the attachment record from the model, see [[Attachments.detach]]. */
+  /** Removes the attachment from the model, see [[Attachments.detach]]. */
   protected def detach(model: IModel, key: String): Unit =
     inTransaction(model, s"You may not remove files from model ${model.getURI}.") {
       Attachments.detach(model, key)
