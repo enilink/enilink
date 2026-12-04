@@ -39,12 +39,13 @@ import scala.util.control.NonFatal
 object FileService extends CorsHelper with Loggable {
   /**
    * Blobs may be fetched from other origins but cookies are never sent along
-   * (`*` together with credentials is rejected by browsers anyway).
+   * (`*` together with credentials is rejected by browsers anyway). Clients
+   * may authenticate with bearer tokens in the `Authorization` header.
    */
   override val CORS_HEADERS: List[(String, String)] = List(
     "Access-Control-Allow-Origin" -> "*",
     "Access-Control-Allow-Methods" -> "GET, HEAD, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers" -> "Accept, Content-Type, Content-Digest, Slug, Prefer, Range, If-Range, If-None-Match",
+    "Access-Control-Allow-Headers" -> "Accept, Authorization, Content-Type, Content-Digest, Slug, Prefer, Range, If-Range, If-None-Match",
     "Access-Control-Expose-Headers" -> "ETag, Link, WWW-Authenticate, Location, Allow, Accept-Post, Content-Range, Content-Disposition, Repr-Digest, Accept-Ranges")
 
   /** Media types that are displayed inline by default, everything else is served as attachment. */
