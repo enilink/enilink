@@ -7,7 +7,7 @@ import net.enilink.platform.core.blobs.FileStore
 import net.enilink.platform.core.security.{ISecureEntity, SecureEntitySupport, SecureModelSetSupport, SecurityUtil}
 import net.enilink.platform.lift.util.Globals
 import net.enilink.platform.security.auth.AuthModule
-import net.enilink.vocab.acl.{Authorization, WEBACL}
+import net.enilink.vocab.acl.{Authorization, ENILINKACL, WEBACL}
 import net.enilink.vocab.foaf.Agent
 import net.enilink.vocab.rdf.RDF
 import net.enilink.vocab.rdfs.Resource
@@ -32,6 +32,7 @@ object SecureFilesLdpServiceTest {
   val alice: URI = SecurityUtil.usernameToUri("alice") // read
   val bob: URI = SecurityUtil.usernameToUri("bob") // read and write
   val carl: URI = SecurityUtil.usernameToUri("carl") // no access
+  val dave: URI = SecurityUtil.usernameToUri("dave") // read and write restricted to resources with own ACLs
 
   @BeforeAll
   def setup(): Unit = {
@@ -60,6 +61,8 @@ object SecureFilesLdpServiceTest {
       createAcl(em, alice, modelUri, WEBACL.MODE_READ)
       createAcl(em, bob, modelUri, WEBACL.MODE_READ)
       createAcl(em, bob, modelUri, WEBACL.MODE_WRITE)
+      createAcl(em, dave, modelUri, WEBACL.MODE_READ)
+      createAcl(em, dave, modelUri, ENILINKACL.MODE_WRITERESTRICTED)
     } finally {
       uow.end()
     }
@@ -222,5 +225,39 @@ class SecureFilesLdpServiceTest {
       uow.end()
     }
     assertEquals(404, code(request(bob, "GET", baseUrl + "/" + key)))
+  }
+
+  @Test
+  def restrictedWritersCannotAttach(): Unit = {
+    // in WriteRestricted mode, users may only change resources that they have an ACL for, which they can't have for
+    // the blob of new content, so its record can't be added
+    assertEquals(403, code(request(dave, "POST", baseUrl, "restricted")))
+    val data = "put by restricted writers"
+    val key = "sha256-" + java.util.HexFormat.of().formatHex(
+      java.security.MessageDigest.getInstance("SHA-256").digest(data.getBytes(StandardCharsets.UTF_8)))
+    assertEquals(403, code(request(dave, "PUT", baseUrl + "/" + key, data)))
+  }
+
+  @Test
+  def restrictedWritersCanAttachBlobsTheyHaveAnAclFor(): Unit = {
+    val data = "blob acl for dave"
+    val key = "sha256-" + java.util.HexFormat.of().formatHex(
+      java.security.MessageDigest.getInstance("SHA-256").digest(data.getBytes(StandardCharsets.UTF_8)))
+    val uow = modelSet.getUnitOfWork
+    uow.begin()
+    try {
+      Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () =>
+        createAcl(modelSet.getModel(modelUri, false).getManager, dave, URIs.createURI("blobs:" + key), WEBACL.MODE_WRITE))
+    } finally {
+      uow.end()
+    }
+    // attaching changes only statements about the blob, not about the model
+    val fileUrl = baseUrl + "/" + key
+    assertEquals(201, code(request(dave, "PUT", fileUrl, data)))
+    val download = request(alice, "GET", fileUrl)
+    assertEquals(200, code(download))
+    drain(download)
+    assertEquals(204, code(request(dave, "DELETE", fileUrl)))
+    assertEquals(404, code(request(alice, "GET", fileUrl)))
   }
 }

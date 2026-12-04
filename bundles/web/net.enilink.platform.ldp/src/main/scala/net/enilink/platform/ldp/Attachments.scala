@@ -5,6 +5,7 @@ import net.enilink.komma.model.{IModel, IModelSet}
 import net.enilink.platform.core.security.ISecureModelSet
 import net.enilink.platform.core.blobs.FileStore
 import net.enilink.platform.lift.util.Globals
+import net.enilink.vocab.acl.WEBACL
 import net.enilink.vocab.rdf.RDF
 import net.enilink.vocab.xmlschema.XMLSCHEMA
 import net.liftweb.common.{Box, Empty}
@@ -20,8 +21,8 @@ import scala.jdk.CollectionConverters.*
  * the content itself, since identical content is stored only once and may be shared by models with different ACLs.
  * Each attachment is recorded in the model itself:
  * {{{
- * <model> files:attachment <blobs:sha256-…> .
  * <blobs:sha256-…> a ldp:NonRDFSource ;
+ *     files:attachedTo <model> ;
  *     dcterms:format "image/png" ; dcterms:title "diagram.png" ; dcterms:extent 48213 ;
  *     dcterms:created "…"^^xsd:dateTime ; dcterms:creator <user> ;
  *     files:attachmentProof "hmac-sha256:…" .
@@ -31,23 +32,24 @@ import scala.jdk.CollectionConverters.*
  * not enough to gain access to the content. Since users who can write a model may also add such records by other
  * means, e.g. with SPARQL, only records with a valid [[AttachmentProof]] count as attachments.
  *
- * A record is kept as long as a statement of the model refers to its blob: the `files:attachment` link of files that
- * were attached to the model itself, e.g. through `/files?model=…`, or the `dcterms:identifier` of resources whose
- * content it is.
+ * A record is kept as long as its blob is attached to the model itself, e.g. through `/files?model=…`, which is
+ * recorded with `files:attachedTo`, or a statement of the model refers to the blob, like the `dcterms:identifier` of
+ * resources whose content it is. The link points from the blob to the model, so that attaching a file only changes
+ * statements about the blob, which matters for models whose ACLs restrict writes to certain resources.
  */
 object Attachments {
   val DCTERMS_EXTENT: URI = DCTERMS.DCTERMS.appendSegment("extent")
   val DCTERMS_CREATOR: URI = DCTERMS.DCTERMS.appendSegment("creator")
 
-  /** Links a model to a file that was attached to the model itself and not only as the content of a resource. */
-  val PROPERTY_ATTACHMENT: URI = URIs.createURI("http://enilink.net/vocab/files#attachment")
+  /** Links a file to a model that it was attached to itself and not only as the content of a resource. */
+  val PROPERTY_ATTACHED_TO: URI = URIs.createURI("http://enilink.net/vocab/files#attachedTo")
 
   /** Attachment properties that are replaced when a file is attached again. */
   private val replacedProperties = List(DCTERMS.DCTERMS_PROPERTY_FORMAT, DCTERMS.DCTERMS_PROPERTY_TITLE, DCTERMS_EXTENT)
 
   /** Properties of an attachment record, which are replaced if the record has no valid proof. */
   private val recordProperties = replacedProperties ++
-    List(DCTERMS.DCTERMS_PROPERTY_CREATED, DCTERMS_CREATOR, AttachmentProof.PROPERTY)
+    List(DCTERMS.DCTERMS_PROPERTY_CREATED, DCTERMS_CREATOR, AttachmentProof.PROPERTY, PROPERTY_ATTACHED_TO)
 
   /** The URI of the blob with the given key, if the key is valid. */
   def blobUri(key: String): Box[URI] =
@@ -108,8 +110,8 @@ object Attachments {
    * without a valid proof is replaced. The changes are made as the current user and are therefore subject to the
    * model's ACLs. Callers should run this in a transaction.
    *
-   * @param directly `true` if the file is attached to the model itself, which is recorded with a `files:attachment`
-   *                 link from the model, `false` if it is only the content of a resource that refers to it
+   * @param directly `true` if the file is attached to the model itself, which is recorded with a `files:attachedTo`
+   *                 link to the model, `false` if it is only the content of a resource that refers to it
    * @return `true` if the file was newly attached, `false` if only its metadata was updated
    */
   def attach(model: IModel, key: String, contentType: String, fileName: String, size: Long,
@@ -132,21 +134,23 @@ object Attachments {
           new Literal(AttachmentProof.create(Globals.fileStore.vend, model.getURI, key)))) ++
         Option(Globals.contextUser.vend).filter(_ != Globals.UNKNOWN_USER)
           .map(user => new Statement(blob, DCTERMS_CREATOR, user)).toList) ++
-      (if (directly && !manager.hasMatchAsserted(model.getURI, PROPERTY_ATTACHMENT, blob))
-        List(new Statement(model.getURI, PROPERTY_ATTACHMENT, blob)) else Nil)
+      (if (directly && !(existing && manager.hasMatchAsserted(blob, PROPERTY_ATTACHED_TO, model.getURI)))
+        List(new Statement(blob, PROPERTY_ATTACHED_TO, model.getURI)) else Nil)
     manager.add(stmts.asJava)
     !existing
   }
 
   /**
-   * Removes the `files:attachment` link of a file from the model, and its record if no resource of the model refers
+   * Removes the `files:attachedTo` link of a file to the model, and its record if no resource of the model refers
    * to the file as its content anymore. The content stays in the file store, since other models may refer to it.
    * Callers should run this in a transaction.
    */
   def detach(model: IModel, key: String): Unit = {
     val blob = blobUri(key).openOrThrowException("only attached keys are detached")
-    model.getManager.remove(List(new StatementPattern(model.getURI, PROPERTY_ATTACHMENT, blob)).asJava)
-    detachUnreferenced(model, List(blob))
+    // decided before removing anything, since in restricted write modes changes are only applied on commit
+    if (isReferenced(model, blob))
+      model.getManager.remove(List(new StatementPattern(blob, PROPERTY_ATTACHED_TO, model.getURI)).asJava)
+    else model.getManager.remove(List(new StatementPattern(blob, null, null)).asJava)
   }
 
   /** The blobs that a resource refers to as its content with `dcterms:identifier`. */
@@ -155,15 +159,20 @@ object Attachments {
       .map(_.getObject).collect { case r: IReference if keyOf(r).isDefined => r }.distinct
 
   /**
-   * Removes the attachment records of those blobs that no statement of the model refers to anymore. The files
-   * can't be accessed through this model afterwards. Callers should run this in a transaction.
+   * Removes the attachment records of those blobs that are neither attached to the model itself nor referred to by
+   * any statement of the model anymore, except ACLs for them. The files can't be accessed through this model
+   * afterwards. Callers should run this in a transaction.
    */
   def detachUnreferenced(model: IModel, blobs: Iterable[IReference]): Unit = {
     val manager = model.getManager
     for (blob <- blobs
          if keyOf(blob).isDefined && manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE)
-         && !manager.hasMatchAsserted(null, null, blob)) {
+         && !manager.hasMatchAsserted(blob, PROPERTY_ATTACHED_TO, model.getURI) && !isReferenced(model, blob)) {
       manager.remove(List(new StatementPattern(blob, null, null)).asJava)
     }
   }
+
+  /** Tests if a statement of the model refers to the blob, apart from ACLs for it. */
+  private def isReferenced(model: IModel, blob: IReference): Boolean =
+    model.getManager.matchAsserted(null, null, blob).toList.asScala.exists(_.getPredicate != WEBACL.PROPERTY_ACCESSTO)
 }
