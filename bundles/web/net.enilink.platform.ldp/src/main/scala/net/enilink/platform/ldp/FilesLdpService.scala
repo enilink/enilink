@@ -196,7 +196,8 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
       tx.commit()
       result
     } catch {
-      case e: AccessDeniedException =>
+      // checks of restricted write modes run on commit, which wraps their exceptions
+      case e: Throwable if Iterator.iterate(e)(_.getCause).takeWhile(_ != null).exists(_.isInstanceOf[AccessDeniedException]) =>
         if (tx.isActive) tx.rollback()
         logger.debug(s"Changing ${model.getURI} was denied", e)
         throw new ProblemException(403, "Forbidden", forbidden)
