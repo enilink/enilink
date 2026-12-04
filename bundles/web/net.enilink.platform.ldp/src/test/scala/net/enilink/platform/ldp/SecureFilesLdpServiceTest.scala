@@ -223,4 +223,23 @@ class SecureFilesLdpServiceTest {
     }
     assertEquals(404, code(request(bob, "GET", baseUrl + "/" + key)))
   }
+
+  @Test
+  def namedFilesFollowModelAcls(): Unit = {
+    val fileUrl = baseUrl + "/secure%20name.txt"
+    assertEquals(403, code(request(alice, "PUT", fileUrl, "by alice")))
+    assertEquals(404, code(request(carl, "PUT", fileUrl, "by carl")))
+    assertEquals(401, code(request(Globals.UNKNOWN_USER, "PUT", fileUrl, "anonymous")))
+    assertEquals(201, code(request(bob, "PUT", fileUrl, "by bob")))
+
+    val download = request(alice, "GET", fileUrl)
+    assertEquals(200, code(download))
+    drain(download)
+    assertEquals(404, code(request(carl, "GET", fileUrl)))
+    assertEquals(401, code(request(Globals.UNKNOWN_USER, "GET", fileUrl)))
+
+    assertEquals(403, code(request(alice, "DELETE", fileUrl)))
+    assertEquals(204, code(request(bob, "DELETE", fileUrl)))
+    assertEquals(404, code(request(alice, "GET", fileUrl)))
+  }
 }
