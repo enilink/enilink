@@ -45,8 +45,8 @@ object FileService extends CorsHelper with Loggable {
   override val CORS_HEADERS: List[(String, String)] = List(
     "Access-Control-Allow-Origin" -> "*",
     "Access-Control-Allow-Methods" -> "GET, HEAD, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers" -> "Accept, Authorization, Content-Type, Content-Digest, Slug, Prefer, Range, If-Range, If-None-Match",
-    "Access-Control-Expose-Headers" -> "ETag, Link, WWW-Authenticate, Location, Allow, Accept-Post, Content-Range, Content-Disposition, Repr-Digest, Accept-Ranges")
+    "Access-Control-Allow-Headers" -> "Accept, Authorization, Content-Type, Content-Digest, Slug, Prefer, Range, If-Range, If-Match, If-None-Match",
+    "Access-Control-Expose-Headers" -> "ETag, Link, WWW-Authenticate, Location, Content-Location, Allow, Accept-Post, Content-Range, Content-Disposition, Repr-Digest, Accept-Ranges")
 
   /** Media types that are displayed inline by default, everything else is served as attachment. */
   val InlineTypes: Set[String] = Set(
@@ -211,6 +211,29 @@ object FileService extends CorsHelper with Loggable {
     }
     stored match {
       case Full(_) => (Upload(key, fileStore.size(key), contentType, fileName), existed)
+      case Failure(msg, _, _) => throw new ProblemException(400, "Invalid request", msg)
+      case _ => throw new ProblemException(400, "No content", "The request has no body.")
+    }
+  }
+
+  /**
+   * Stores the raw request body under the file name given by the caller. The body may be verified with a
+   * `Content-Digest` header (RFC 9530).
+   *
+   * @throws ProblemException if the request is a multipart or form request or has no body
+   */
+  def storeBody(req: Req, fileName: String): Upload = {
+    val fileStore = Globals.fileStore.vend
+    if (req.uploadedFiles.nonEmpty || req.contentType.exists(_.toLowerCase.startsWith("application/x-www-form-urlencoded"))) {
+      throw new ProblemException(415, "Unsupported content", "Send the file as raw request body.")
+    }
+    val contentType = req.contentType.openOr("application/octet-stream")
+    val expectedKey = expectedKeyFromDigest(req.header("Content-Digest"))
+    withBody(req) { in =>
+      val key = fileStore.store(in, expectedKey.orNull, maxUploadSize)
+      Upload(key, fileStore.size(key), contentType, fileName)
+    } match {
+      case Full(upload) => upload
       case Failure(msg, _, _) => throw new ProblemException(400, "Invalid request", msg)
       case _ => throw new ProblemException(400, "No content", "The request has no body.")
     }
