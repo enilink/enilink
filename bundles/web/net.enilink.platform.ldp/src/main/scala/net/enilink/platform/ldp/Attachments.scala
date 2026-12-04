@@ -33,12 +33,19 @@ object Attachments {
   val DCTERMS_EXTENT: URI = DCTERMS.DCTERMS.appendSegment("extent")
   val DCTERMS_CREATOR: URI = DCTERMS.DCTERMS.appendSegment("creator")
 
+  /**
+   * Marks a record of a file that was attached to the model itself, e.g. through `/files?model=…`, and not only as
+   * the content of a resource. Such records are kept when no resource refers to the content anymore.
+   */
+  val PROPERTY_ATTACHED_DIRECTLY: URI = URIs.createURI("http://enilink.net/vocab/files#attachedDirectly")
+  private val TRUE = new Literal("true", XMLSCHEMA.TYPE_BOOLEAN)
+
   /** Attachment properties that are replaced when a file is attached again. */
   private val replacedProperties = List(DCTERMS.DCTERMS_PROPERTY_FORMAT, DCTERMS.DCTERMS_PROPERTY_TITLE, DCTERMS_EXTENT)
 
   /** Properties of an attachment record, which are replaced if the record has no valid proof. */
   private val recordProperties = replacedProperties ++
-    List(DCTERMS.DCTERMS_PROPERTY_CREATED, DCTERMS_CREATOR, AttachmentProof.PROPERTY)
+    List(DCTERMS.DCTERMS_PROPERTY_CREATED, DCTERMS_CREATOR, AttachmentProof.PROPERTY, PROPERTY_ATTACHED_DIRECTLY)
 
   /** The URI of the blob with the given key, if the key is valid. */
   def blobUri(key: String): Box[URI] =
@@ -77,9 +84,13 @@ object Attachments {
    * without a valid proof is replaced. The changes are made as the current user and are therefore subject to the
    * model's ACLs. Callers should run this in a transaction.
    *
+   * @param directly `true` if the file is attached to the model itself, `false` if it is only the content of a
+   *                 resource and may be detached with [[detachUnreferenced]]. A file that was attached directly once
+   *                 stays so.
    * @return `true` if the file was newly attached, `false` if only its metadata was updated
    */
-  def attach(model: IModel, key: String, contentType: String, fileName: String, size: Long): Boolean = {
+  def attach(model: IModel, key: String, contentType: String, fileName: String, size: Long,
+             directly: Boolean): Boolean = {
     val blob = blobUri(key).openOrThrowException("keys returned by the file store are valid")
     val manager = model.getManager
     val existing = isAttached(model, blob)
@@ -97,7 +108,9 @@ object Attachments {
         new Statement(blob, AttachmentProof.PROPERTY,
           new Literal(AttachmentProof.create(Globals.fileStore.vend, model.getURI, key)))) ++
         Option(Globals.contextUser.vend).filter(_ != Globals.UNKNOWN_USER)
-          .map(user => new Statement(blob, DCTERMS_CREATOR, user)).toList)
+          .map(user => new Statement(blob, DCTERMS_CREATOR, user)).toList) ++
+      (if (directly && !(existing && manager.hasMatchAsserted(blob, PROPERTY_ATTACHED_DIRECTLY, TRUE)))
+        List(new Statement(blob, PROPERTY_ATTACHED_DIRECTLY, TRUE)) else Nil)
     manager.add(stmts.asJava)
     !existing
   }
@@ -118,13 +131,14 @@ object Attachments {
       .map(_.getObject).collect { case r: IReference if keyOf(r).isDefined => r }.distinct
 
   /**
-   * Removes the attachment records of those blobs that no statement of the model refers to anymore. Callers should
-   * run this in a transaction.
+   * Removes the attachment records of those blobs that no statement of the model refers to anymore, unless they
+   * were attached directly (see [[attach]]). Callers should run this in a transaction.
    */
   def detachUnreferenced(model: IModel, blobs: Iterable[IReference]): Unit = {
     val manager = model.getManager
     for (blob <- blobs; key <- keyOf(blob)
          if manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE)
+         && !manager.hasMatchAsserted(blob, PROPERTY_ATTACHED_DIRECTLY, TRUE)
          && !manager.hasMatchAsserted(null, null, blob)) {
       detach(model, key)
     }
