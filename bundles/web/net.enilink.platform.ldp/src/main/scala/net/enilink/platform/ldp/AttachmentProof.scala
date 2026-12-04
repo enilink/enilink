@@ -5,7 +5,7 @@ import net.enilink.platform.core.blobs.FileStore
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.attribute.PosixFilePermissions
-import java.nio.file.{FileAlreadyExistsException, Files, Path, Paths}
+import java.nio.file.{FileAlreadyExistsException, FileSystemException, Files, Path, Paths}
 import java.security.{MessageDigest, SecureRandom}
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
@@ -91,7 +91,8 @@ object AttachmentProof {
       Files.writeString(temp, Base64.getEncoder.encodeToString(bytes) + "\n", StandardCharsets.US_ASCII)
       try Files.createLink(file, temp) catch {
         case _: FileAlreadyExistsException => // created by someone else
-        case _: UnsupportedOperationException =>
+        // file systems without hard links may also report a FileSystemException, e.g. FAT
+        case _: UnsupportedOperationException | _: FileSystemException =>
           try Files.move(temp, file) catch {
             case _: FileAlreadyExistsException =>
           }

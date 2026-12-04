@@ -136,11 +136,12 @@ class LiftModule extends Logger {
     LiftRules.handleMimeFile = OnDiskFileParamHolder.apply
     // files are served per model by net.enilink.platform.ldp.FilesLdpService
 
-    // modify cache control for the FileService
+    // files and their listings depend on the ACLs of the model, so caches must revalidate them; Lift only uses
+    // these headers if a response doesn't set them itself, like FileService.serveFile does for downloads
     val defaultHeaders = LiftRules.defaultHeaders
     LiftRules.defaultHeaders = {
       case (_, Req("files" :: _, _, _)) =>
-        List("Cache-Control" -> "private", "Pragma" -> "")
+        List("Cache-Control" -> "private, no-cache", "Pragma" -> "")
       case other => defaultHeaders(other)
     }
 
