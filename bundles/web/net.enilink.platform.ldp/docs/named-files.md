@@ -52,7 +52,7 @@ A named file is a resource in the model that points to an attachment, like the b
 resources of LDP containers do:
 
 ```turtle
-<{M}/files/restart.txt> a ldp:NonRDFSource ;
+<{M}#files/restart.txt> a ldp:NonRDFSource ;
     dcterms:title "restart.txt" ;
     dcterms:identifier <blobs:sha256-…> ;      # the current content
     dcterms:created "…"^^xsd:dateTime ;
@@ -64,11 +64,26 @@ resources of LDP containers do:
     files:attachmentProof "hmac-sha256:…" .
 ```
 
-**IRI of a named file:** `{M}/files/{percent-encoded name}`, or `{M}files/{…}` if the model IRI ends
-with `/`. Since the IRI is derived from the name, names are unique by construction: two PUTs of
-the same name write the same resource. Looking names up by a property such as `files:name` would
-need a uniqueness check on every write, and statements written by other means (e.g. SPARQL)
-could still create duplicates.
+**IRI of a named file:** `{M}#files/{percent-encoded name}`. If the model IRI already has a
+fragment, e.g. `http://example.org/onto#`, the fragment is dropped first, giving
+`http://example.org/onto#files/restart.txt`. Since names contain no `/`, `files/` is the only `/`
+in the fragment.
+
+- **Unique by construction:** since the IRI is derived from the name, two PUTs of the same name
+  write the same resource. Looking names up by a property such as `files:name` would need a
+  uniqueness check on every write, and statements written by other means (e.g. SPARQL) could
+  still create duplicates.
+- **Outside the URI spaces the model already uses:** models often have path-like resources below
+  their IRI (`{M}/items/1`), and configured LDP containers map request paths to resources of the
+  model whose IRI is a prefix of the path. Request paths never contain fragments, so named files
+  can't be reached through an LDP container or collide with members created there. The fragments
+  of a model are usually terms like `#Person`, which don't contain a `/`.
+- **Dereferenceable:** clients don't send the fragment, so requesting the IRI fetches the model
+  document `{M}`, which describes the named file and points to its content (the "hash IRI"
+  pattern of Linked Data). The content itself is served at `/files/{name}?model=M`.
+- **Short in Turtle:** with `@base <{M}>`, the IRI is just `<#files/restart.txt>`.
+- **Works with the generic LDP view:** `GenericLdpService` takes resource IRIs as query parameters
+  and supports fragments, e.g. `/ldp/?model=M&resource=…%23files%2Frestart.txt`.
 
 **Format:** the content type stays on the attachment record, as for key URLs. `dcterms:title`
 of the named resource is the name and is used for `Content-Disposition`.
@@ -128,8 +143,8 @@ Like key URLs, with these differences:
 
 ```turtle
 </files?model=M> ldp:contains </files/restart.txt?model=M>, </files/sha256-…?model=M> .
-</files/restart.txt?model=M> foaf:primaryTopic <{M}/files/restart.txt> .
-<{M}/files/restart.txt> dcterms:identifier <blobs:sha256-…> ; dcterms:title "restart.txt" .
+</files/restart.txt?model=M> foaf:primaryTopic <{M}#files/restart.txt> .
+<{M}#files/restart.txt> dcterms:identifier <blobs:sha256-…> ; dcterms:title "restart.txt" .
 ```
 
 Clients can tell which key a name currently points to. See the open questions about hiding
@@ -158,7 +173,7 @@ attachments that are only reachable through a name.
 ## Implementation sketch
 
 - **`NamedFiles`** (new, next to `Attachments`): parses and validates names, maps a name to its
-  IRI, looks up the current key (only if attached), and sets or removes a name within a transaction.
+  fragment IRI (dropping a fragment of the model IRI), looks up the current key (only if attached), and sets or removes a name within a transaction.
 - **`FilesLdpService`:** `FilePath` distinguishes keys from names, and new handlers serve GET,
   PUT and DELETE for names. Downloads reuse `FileService.serveFile` with extra headers
   (`Content-Location`).
@@ -176,24 +191,35 @@ attachments that are only reachable through a name.
 - `If-Match` and `If-None-Match: *` (`412`), `Content-Digest` mismatch (`422`).
 - DELETE (`204`, then `404`), with content detached unless referred to otherwise.
 - Names with spaces and non-ASCII characters round-trip, and NFC and NFD forms address the same name.
+- IRIs: `{M}#files/{name}` for models without a fragment, and the fragment of the model IRI is
+  dropped for models like `http://example.org/onto#`.
 - Invalid names: `/`, `%2F`, `..`, `index`, and names that are valid keys (`400`).
 - A named resource written with SPARQL that points to content not attached to M gets `404`.
 - ACLs in a model set with ACLs: readers GET, only writers PUT and DELETE, others get `404`,
   anonymous users get `401`.
 - The listing contains named files with their current key.
 
+## Alternatives considered
+
+- **Path IRI `{M}/files/{name}`:** could collide with resources that the model already has below
+  its IRI. If the model is also an LDP container, named files would become reachable through the
+  container at `/{container}/files/{name}` and could collide with members created there. Requesting
+  the IRI would only lead somewhere if the server served that path.
+- **URN `urn:enilink:file:…`:** no collisions, but it can't be dereferenced, and it would have to
+  contain the model IRI to be unique per model.
+- **Any IRI with a `files:name` property:** gives free choice of IRIs, but names would need a
+  uniqueness check on every write, and statements written by other means could still create
+  duplicates.
+
 ## Open questions
 
-1. **IRI of named files:** `{M}/files/{name}` could collide with resources the model already uses
-   under that path. Alternatives are a fragment (`{M}#files/{name}`) or a dedicated scheme
-   (`urn:enilink:file:…`), which can't be dereferenced.
-2. **Subfolders:** should `/` be allowed in names (`/files/docs/restart.txt`)? That would raise
+1. **Subfolders:** should `/` be allowed in names (`/files/docs/restart.txt`)? That would raise
    the question of folder listings and of whether folders are LDP containers.
-3. **Listing:** should attachments that are only reachable through a name be hidden from the
+2. **Listing:** should attachments that are only reachable through a name be hidden from the
    listing to avoid duplicates?
-4. **Renaming:** is PUT of the new name plus DELETE of the old one enough, or is a dedicated
+3. **Renaming:** is PUT of the new name plus DELETE of the old one enough, or is a dedicated
    operation needed (e.g. `MOVE` or a PATCH of the title)?
-5. **History:** should replaced content stay reachable through the name, e.g. with
+4. **History:** should replaced content stay reachable through the name, e.g. with
    `prov:wasRevisionOf` links between versions, instead of being detached?
-6. **LDP containers:** should binary resources of LDP containers and named files share their
+5. **LDP containers:** should binary resources of LDP containers and named files share their
    implementation, since both are resources that point to attachments?
