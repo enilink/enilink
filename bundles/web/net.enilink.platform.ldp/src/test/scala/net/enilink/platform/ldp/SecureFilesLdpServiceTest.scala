@@ -227,22 +227,62 @@ class SecureFilesLdpServiceTest {
     assertEquals(404, code(request(bob, "GET", baseUrl + "/" + key)))
   }
 
-  @Test
-  def restrictedWritersCannotAttach(): Unit = {
-    // in WriteRestricted mode, users may only change resources that they have an ACL for, which they can't have for
-    // the blob of new content, so its record can't be added
-    assertEquals(403, code(request(dave, "POST", baseUrl, "restricted")))
-    val data = "put by restricted writers"
-    val key = "sha256-" + java.util.HexFormat.of().formatHex(
-      java.security.MessageDigest.getInstance("SHA-256").digest(data.getBytes(StandardCharsets.UTF_8)))
-    assertEquals(403, code(request(dave, "PUT", baseUrl + "/" + key, data)))
+  def keyOf(data: String): String = "sha256-" + java.util.HexFormat.of().formatHex(
+    java.security.MessageDigest.getInstance("SHA-256").digest(data.getBytes(StandardCharsets.UTF_8)))
+
+  /** The current statements about a resource of the model. */
+  def statementsAbout(resource: IReference): List[IStatement] = {
+    val uow = modelSet.getUnitOfWork
+    uow.begin()
+    try {
+      Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () =>
+        modelSet.getModel(modelUri, false).getManager.matchAsserted(resource, null, null).toList)
+        .toArray(Array.empty[IStatement]).toList
+    } finally {
+      uow.end()
+    }
   }
 
   @Test
-  def restrictedWritersCanAttachBlobsTheyHaveAnAclFor(): Unit = {
+  def restrictedWritersOwnTheFilesTheyAttach(): Unit = {
+    val upload = request(dave, "POST", baseUrl, "attached by dave")
+    assertEquals(201, code(upload))
+    val fileUrl = location(upload).takeWhile(_ != '?')
+    val blob = URIs.createURI("blobs:" + fileUrl.substring(fileUrl.lastIndexOf('/') + 1))
+    assertTrue(statementsAbout(blob).exists(s => s.getPredicate == WEBACL.PROPERTY_OWNER && s.getObject == dave))
+
+    val download = request(alice, "GET", fileUrl)
+    assertEquals(200, code(download))
+    drain(download)
+
+    // as the owner, dave may replace and detach the file later on
+    assertEquals(200, code(request(dave, "PUT", fileUrl, "attached by dave")))
+    assertEquals(204, code(request(dave, "DELETE", fileUrl)))
+    assertEquals(404, code(request(alice, "GET", fileUrl)))
+    assertEquals(Nil, statementsAbout(blob))
+  }
+
+  @Test
+  def restrictedWritersCannotChangeFilesOfOthers(): Unit = {
+    val data = "attached by bob"
+    val fileUrl = baseUrl + "/" + keyOf(data)
+    assertEquals(201, code(request(bob, "PUT", fileUrl, data)))
+    assertFalse(statementsAbout(URIs.createURI("blobs:" + keyOf(data))).exists(_.getPredicate == WEBACL.PROPERTY_OWNER))
+    assertEquals(403, code(request(dave, "PUT", fileUrl, data)))
+    assertEquals(403, code(request(dave, "DELETE", fileUrl)))
+    assertEquals(200, code(request(bob, "HEAD", fileUrl)))
+  }
+
+  @Test
+  def readersCannotAttachThroughTheSystemUser(): Unit = {
+    // only users with a write mode for the model get the record written for them
+    assertEquals(403, code(request(alice, "PUT", baseUrl + "/" + keyOf("by alice"), "by alice")))
+  }
+
+  @Test
+  def aclsForBlobsDontKeepThemAttached(): Unit = {
     val data = "blob acl for dave"
-    val key = "sha256-" + java.util.HexFormat.of().formatHex(
-      java.security.MessageDigest.getInstance("SHA-256").digest(data.getBytes(StandardCharsets.UTF_8)))
+    val key = keyOf(data)
     val uow = modelSet.getUnitOfWork
     uow.begin()
     try {
@@ -251,7 +291,7 @@ class SecureFilesLdpServiceTest {
     } finally {
       uow.end()
     }
-    // attaching changes only statements about the blob, not about the model
+    // dave may write the blob through the ACL, which doesn't keep it attached after it was detached
     val fileUrl = baseUrl + "/" + key
     assertEquals(201, code(request(dave, "PUT", fileUrl, data)))
     val download = request(alice, "GET", fileUrl)
