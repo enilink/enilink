@@ -292,10 +292,12 @@ class LDPHelper extends RestHelper {
           if (handler.isDeletable) {
             // the binary content of non-RDF resources is not deleted from the file store:
             // identical content is stored only once and may be referenced by other resources
-            val content = Attachments.contentOf(m, requestedUri)
-            manager.removeRecursive(requestedUri, true)
-            // content that nothing else in the model refers to can't be accessed through the model anymore
-            if (content.nonEmpty) transactional(m)(Attachments.detachUnreferenced(m, content))
+            transactional(m) {
+              val content = Attachments.contentOf(m, requestedUri)
+              manager.removeRecursive(requestedUri, true)
+              // content that nothing else in the model refers to can't be accessed through the model anymore
+              Attachments.detachUnreferenced(m, content)
+            }
             if (res.getURI == requestedUri) new ModelsRest().deleteModel(null, requestedUri)
             val parent = parentUri(requestedUri)
             if (parent.isDefined)
@@ -381,7 +383,7 @@ class LDPHelper extends RestHelper {
         val resourceManager = resourceModel.getManager
         transactional(resourceModel) {
           // the content may only be served through models that it is attached to
-          Attachments.attach(resourceModel, fsKey, mimeType, fileName, binaryBody.length)
+          Attachments.attach(resourceModel, fsKey, mimeType, fileName, binaryBody.length, directly = false)
           //add server-managed properties
           //FIXME use mapping
           resourceManager.add(List(
@@ -609,15 +611,18 @@ class LDPHelper extends RestHelper {
             else {
               val fileName = res.fileName()
               Globals.fileStore.make.map { fs => {
-                // the previous content is kept since it may be referenced by other resources
+                // the previous content stays in the file store since it may be referenced by other resources
                 val fk = fs.store(bin)
                 val format = req.contentType.openOr("application/octet-stream")
                 transactional(m) {
+                  val previous = Attachments.contentOf(m, resourceUri)
                   // the content may only be served through models that it is attached to
-                  Attachments.attach(m, fk, format, fileName, bin.length)
+                  Attachments.attach(m, fk, format, fileName, bin.length, directly = false)
                   res.fileName(fileName)
                   res.identifier(URIs.createURI(s"""blobs:$fk"""))
                   res.format(format)
+                  // like after DELETE, previous content that nothing else refers to isn't accessible anymore
+                  Attachments.detachUnreferenced(m, previous)
                 }
                 new OperationResponse()
               }
@@ -713,10 +718,12 @@ class LDPHelper extends RestHelper {
 
     def isEmpty: Boolean = 0 == stmts.size
 
-    def fileKey: Option[String] = stmts.find(stmt => stmt.getPredicate == URIs.createURI("http://purl.org/dc/terms/identifier")) match {
-      case Some(stmt) => Some(stmt.getObject.asInstanceOf[IReference].getURI.localPart())
-      case None => None
-    }
+    /**
+     * The key of the content of a non-RDF resource. It is only taken from `blobs:` URIs, since only those are
+     * checked for an attachment to the model by [[getNoneRdfContent]].
+     */
+    def fileKey: Option[String] = stmts.filter(_.getPredicate == DCTERMS.DCTERMS_PROPERTY_IDENTIFIER)
+      .map(_.getObject).collect { case r: IReference => r }.flatMap(Attachments.keyOf).sorted.headOption
 
     /** The file name of a non-RDF resource as recorded by the resource itself. */
     def fileName: Option[String] = stmts.find(_.getPredicate == DCTERMS.DCTERMS_PROPERTY_TITLE).map(_.getObject)
@@ -778,12 +785,14 @@ class LDPHelper extends RestHelper {
           case e: Exception => e.printStackTrace(); Failure("Unable to generate " + mimeType + ": " + e.getMessage, Full(e), Empty)
         }
       }
-      else {
-        Globals.fileStore.make.map { fs =>
-          Using.resource(fs.openStream(fileKey.get))(_.transferTo(output))
-        }
-        val contentType = FileService.safeContentType(mimeType)
-        Full((output.size, output, contentType, linkHeaders ::: binaryHeaders(contentType)))
+      else fileKey match {
+        case Some(key) =>
+          Globals.fileStore.make.map { fs =>
+            Using.resource(fs.openStream(key))(_.transferTo(output))
+          }
+          val contentType = FileService.safeContentType(mimeType)
+          Full((output.size, output, contentType, linkHeaders ::: binaryHeaders(contentType)))
+        case None => Failure("Unable to generate " + mimeType + ": the resource has no content")
       }
     }
 

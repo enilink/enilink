@@ -152,6 +152,56 @@ class LDPHelperTest {
     assertEquals(404, resp.map(_.code).getOrElse(-1), text)
   }
 
+  /**
+   * The key of the content must only be taken from `blobs:` URIs: an identifier with another scheme whose last
+   * segment looks like a key must not serve the content either, also not next to an attached blob.
+   */
+  @Test
+  def binaryResourceWithKeyInOtherUriDoesntServeForeignContent(): Unit = {
+    val key = Globals.fileStore.vend.store("other foreign content".getBytes(StandardCharsets.UTF_8))
+    val ownKey = Globals.fileStore.vend.store("own content".getBytes(StandardCharsets.UTF_8))
+    val disguised = URIs.createURI("http://attacker.example/" + key)
+    val onlyDisguised = containerUri.appendLocalPart("disguised")
+    val mixed = containerUri.appendLocalPart("mixed")
+    val literal = containerUri.appendLocalPart("literal")
+    val uow = modelSet.getUnitOfWork
+    uow.begin()
+    try {
+      val model = modelSet.getModel(containerUri, false)
+      val tx = model.getManager.getTransaction
+      tx.begin()
+      Attachments.attach(model, ownKey, "text/plain", "own.txt", 11, directly = false)
+      tx.commit()
+      model.getManager.add(List(
+        new Statement(containerUri, LDP.PROPERTY_CONTAINS, onlyDisguised),
+        new Statement(onlyDisguised, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
+        new Statement(onlyDisguised, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, disguised),
+        new Statement(onlyDisguised, DCTERMS.DCTERMS_PROPERTY_FORMAT, new Literal("text/plain")),
+        new Statement(containerUri, LDP.PROPERTY_CONTAINS, mixed),
+        new Statement(mixed, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
+        new Statement(mixed, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, URIs.createURI("blobs:" + ownKey)),
+        new Statement(mixed, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, disguised),
+        new Statement(mixed, DCTERMS.DCTERMS_PROPERTY_FORMAT, new Literal("text/plain")),
+        // a literal as identifier must not cause an error
+        new Statement(containerUri, LDP.PROPERTY_CONTAINS, literal),
+        new Statement(literal, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
+        new Statement(literal, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, new Literal(key)),
+        new Statement(literal, DCTERMS.DCTERMS_PROPERTY_FORMAT, new Literal("text/plain"))
+      ).asJava)
+    } finally {
+      uow.end()
+    }
+
+    val responses = List("disguised", "mixed", "literal").map(name => name -> get("http://foo.com/rdf/" + name))
+    val leaked = responses.collect { case (name, Full(InMemoryResponse(data, _, _, _)))
+      if new String(data, StandardCharsets.UTF_8).contains("other foreign content") => name
+    }
+    assertEquals(Nil, leaked, "content of a foreign blob was served")
+    // the attached content of the resource is served
+    assertEquals("own content", body(responses(1)._2))
+    assertTrue(responses(2)._2.map(_.code).exists(_ < 500), responses(2)._2.toString)
+  }
+
   def send(httpMethod: String, url: String, data: String, hdrs: Map[String, List[String]] = Map.empty,
            // text/plain would be parsed as N-Triples
            ct: String = "application/octet-stream", helper: LDPHelper = TestLdp): Box[BasicResponse] = {
@@ -204,6 +254,9 @@ class LDPHelperTest {
     val key = Globals.fileStore.vend.store("new content".getBytes(StandardCharsets.UTF_8))
     assertTrue(attachedKeys(containerUri).contains(key))
     assertEquals("new content", body(get(requestUrl)))
+    // like after DELETE, the previous content isn't attached anymore
+    val oldKey = Globals.fileStore.vend.store("old content".getBytes(StandardCharsets.UTF_8))
+    assertFalse(attachedKeys(containerUri).contains(oldKey))
   }
 
   def postBinary(data: String, name: String): String = {
@@ -248,6 +301,28 @@ class LDPHelperTest {
     assertEquals("shared by two resources", body(get(second)))
     delete(second)
     assertFalse(attachedKeys(containerUri).contains(key))
+  }
+
+  /** Files attached to the model itself, e.g. through `/files?model=…`, stay attached if a resource with the same content is deleted. */
+  @Test
+  def deletingBinaryResourceKeepsDirectAttachment(): Unit = {
+    val data = "attached directly and as content"
+    val key = Globals.fileStore.vend.store(data.getBytes(StandardCharsets.UTF_8))
+    val uow = modelSet.getUnitOfWork
+    uow.begin()
+    try {
+      val model = modelSet.getModel(containerUri, false)
+      val tx = model.getManager.getTransaction
+      tx.begin()
+      Attachments.attach(model, key, "text/plain", "direct.txt", data.length, directly = true)
+      tx.commit()
+    } finally {
+      uow.end()
+    }
+    val url = postBinary(data, "content.txt")
+    val resp = delete(url)
+    assertTrue(resp.map(_.code).exists(c => c >= 200 && c < 300), resp.toString)
+    assertTrue(attachedKeys(containerUri).contains(key))
   }
 
   @Test

@@ -2,6 +2,7 @@ package net.enilink.platform.ldp
 
 import net.enilink.komma.core.*
 import net.enilink.komma.model.IModel
+import net.enilink.platform.core.security.AccessDeniedException
 import net.enilink.platform.lift.rest.FileService
 import net.enilink.platform.lift.rest.FileService.{FileMeta, ProblemException, Upload}
 import net.enilink.platform.lift.util.{Globals, ModelAccess}
@@ -171,7 +172,7 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
    */
   protected def attach(model: IModel, upload: Upload): Boolean =
     inTransaction(model, s"You may not attach files to model ${model.getURI}.") {
-      Attachments.attach(model, upload.key, upload.contentType, upload.fileName, upload.size)
+      Attachments.attach(model, upload.key, upload.contentType, upload.fileName, upload.size, directly = true)
     }
 
   /** Removes the attachment record from the model, see [[Attachments.detach]]. */
@@ -182,7 +183,7 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
 
   /**
    * Runs `f` in a transaction of the model's manager. Changes rejected by the model's ACLs are reported as
-   * `403 Forbidden` with the given message.
+   * `403 Forbidden` with the given message, other failures are passed on.
    */
   private def inTransaction[A](model: IModel, forbidden: String)(f: => A): A = {
     val tx = model.getManager.getTransaction
@@ -192,9 +193,9 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
       tx.commit()
       result
     } catch {
-      case e: KommaException =>
+      case e: AccessDeniedException =>
         if (tx.isActive) tx.rollback()
-        logger.debug(s"Changing ${model.getURI} failed", e)
+        logger.debug(s"Changing ${model.getURI} was denied", e)
         throw new ProblemException(403, "Forbidden", forbidden)
       case e: Throwable =>
         if (tx.isActive) tx.rollback()
