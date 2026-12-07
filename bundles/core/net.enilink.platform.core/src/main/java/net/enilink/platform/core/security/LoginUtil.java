@@ -13,6 +13,7 @@ import org.eclipse.equinox.security.auth.LoginContextFactory;
 import org.osgi.framework.FrameworkUtil;
 
 import javax.security.auth.login.Configuration;
+import javax.security.auth.login.LoginException;
 import java.net.MalformedURLException;
 import java.net.URISyntaxException;
 import java.net.URL;
@@ -68,9 +69,10 @@ public class LoginUtil {
 	}
 
 	/**
-	 * Creates an authenticator for bearer tokens, or none if the JAAS
-	 * configuration has no entry for {@link #getBearerJaasConfigName()}. Then
-	 * bearer tokens are ignored as before.
+	 * Creates an authenticator for bearer tokens, or none if neither the JAAS
+	 * file nor the JAAS configuration of the runtime has an entry for
+	 * {@link #getBearerJaasConfigName()}. Then bearer tokens are ignored as
+	 * before.
 	 */
 	public static Optional<BearerAuthenticator> createBearerAuthenticator() {
 		String name = getBearerJaasConfigName();
@@ -80,20 +82,48 @@ public class LoginUtil {
 		}
 		return Optional.of(new BearerAuthenticator(handler -> {
 			ILoginContext context = LoginContextFactory.createContext(name, jaasConfigUrl, handler);
-			context.login();
+			try {
+				context.login();
+			} catch (LoginException e) {
+				throw reasonOf(e);
+			}
 			return context.getSubject();
 		}, BEARER_MAX_CACHE_TIME, BEARER_MAX_CACHE_SIZE));
 	}
 
+	/**
+	 * Karaf, for example, logs in with the entries of its own JAAS
+	 * configuration and ignores the JAAS file.
+	 */
 	static boolean hasJaasConfigEntry(URL jaasConfigUrl, String name) {
+		return readJaasConfig(jaasConfigUrl).getAppConfigurationEntry(name) != null
+				|| activeJaasConfig().map(c -> c.getAppConfigurationEntry(name) != null).orElse(false);
+	}
+
+	private static Configuration readJaasConfig(URL jaasConfigUrl) {
 		try {
 			// parses the same file format as Equinox
-			Configuration configuration = Configuration.getInstance("JavaLoginConfig",
-					new URIParameter(jaasConfigUrl.toURI()));
-			return configuration.getAppConfigurationEntry(name) != null;
+			return Configuration.getInstance("JavaLoginConfig", new URIParameter(jaasConfigUrl.toURI()));
 		} catch (NoSuchAlgorithmException | URISyntaxException e) {
 			throw new IllegalStateException("Cannot read JAAS configuration " + jaasConfigUrl, e);
 		}
+	}
+
+	private static Optional<Configuration> activeJaasConfig() {
+		try {
+			return Optional.of(Configuration.getConfiguration());
+		} catch (SecurityException e) {
+			// no JAAS configuration is installed
+			return Optional.empty();
+		}
+	}
+
+	/**
+	 * Equinox replaces the message of the login modules, e.g. why a token was
+	 * rejected, with a generic one and keeps the original as cause.
+	 */
+	static LoginException reasonOf(LoginException e) {
+		return e.getCause() instanceof LoginException cause ? cause : e;
 	}
 
 	public static List<Pair<String, String>> getLoginMethods() {

@@ -37,6 +37,24 @@ To enable it, add an entry named `Bearer` with the `OidcLoginModule` to the JAAS
 configuration. The default `jaas.conf` of `net.enilink.platform.core` contains a commented
 example; the options are described in the Javadoc of
 `net.enilink.platform.security.oidc.OidcLoginModule`.
+In the Karaf server, define the entry as a `jaas:config` in the `deploy` directory instead,
+since Karaf logs in with its own JAAS configuration:
+
+[source,xml]
+----
+<blueprint xmlns="http://www.osgi.org/xmlns/blueprint/v1.0.0"
+           xmlns:jaas="http://karaf.apache.org/xmlns/jaas/v1.1.0">
+  <jaas:config name="Bearer">
+    <jaas:module className="net.enilink.platform.security.oidc.OidcLoginModule" flags="required">
+      jwksUrl = https://login.microsoftonline.com/TENANT_ID/discovery/v2.0/keys
+      issuer = https://login.microsoftonline.com/TENANT_ID/v2.0
+      audience = api://my-app
+      userClaim = oid
+      groupsClaim = roles
+    </jaas:module>
+  </jaas:config>
+</blueprint>
+----
 
 The https://linkedfactory.github.io/linkedfactory-pod/[LinkedFactory Pod documentation]
 describes a complete setup with Entra ID and Keycloak.
