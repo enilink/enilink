@@ -83,11 +83,6 @@
 		</dependency>
 		<dependency>
 			<groupId>org.eclipse.platform</groupId>
-			<artifactId>org.eclipse.equinox.security</artifactId>
-			<version>1.4.700</version>
-		</dependency>
-		<dependency>
-			<groupId>org.eclipse.platform</groupId>
 			<artifactId>org.eclipse.core.commands</artifactId>
 			<version>3.12.500</version>
 		</dependency>

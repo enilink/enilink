@@ -57,30 +57,6 @@
 	</extension>
 
 	<extension
-			id="com.sun.security.auth.module.Krb5LoginModule"
-			point="org.eclipse.equinox.security.loginModule">
-		<loginModule
-				class="com.sun.security.auth.module.Krb5LoginModule"
-				description="Kerberos LoginModule">
-		</loginModule>
-	</extension>
-
-	<extension
-			point="org.eclipse.equinox.security.callbackHandlerMapping">
-		<callbackHandlerMapping
-				callbackHandlerId="net.enilink.platform.security.callbackHandler"
-				configName="Kerberos">
-		</callbackHandlerMapping>
-	</extension>
-	<extension
-			point="org.eclipse.equinox.security.callbackHandlerMapping">
-		<callbackHandlerMapping
-				callbackHandlerId="net.enilink.platform.security.callbackHandler"
-				configName="OpenID">
-		</callbackHandlerMapping>
-	</extension>
-
-	<extension
 			id="application"
 			point="org.eclipse.core.runtime.applications">
 		<application
@@ -105,13 +81,6 @@
 				id="net.enilink.platform.internal.workbench.SnippetRunner"
 				path="/snippet">
 		</entrypoint>
-	</extension>
-	<extension
-			id="net.enilink.platform.security.callbackHandler"
-			point="org.eclipse.equinox.security.callbackHandler">
-		<callbackHandler
-				class="net.enilink.platform.workbench.auth.LoginDialog">
-		</callbackHandler>
 	</extension>
 	<extension
 			point="org.eclipse.ui.menus">
