@@ -210,6 +210,22 @@ public class LoginConfigurationTest {
 	}
 
 	@Test
+	public void testExamples() throws Exception {
+		LoginConfiguration configuration = configuration("config/login-examples.ttl");
+		Assert.assertEquals(List.of(new Pair<>("eniLINK", "eniLINK"), new Pair<>("LDAP", "LDAP"),
+				new Pair<>("Kerberos", "Kerberos")), configuration.getLoginMethods());
+		Assert.assertEquals("The commented example must not enable bearer tokens.", Optional.empty(),
+				configuration.getBearerEntry());
+		for (String method : List.of("eniLINK", "LDAP", "Kerberos")) {
+			for (AppConfigurationEntry entry : configuration.getAppConfigurationEntry(method)) {
+				Object module = entry.getOptions().get(DelegatingLoginModule.MODULE);
+				Assert.assertTrue(method + " uses an unknown module " + module, "enilink".equals(module)
+						|| entry.getOptions().get(DelegatingLoginModule.FACTORY) != null);
+			}
+		}
+	}
+
+	@Test
 	public void testJdkModuleByClassName() throws Exception {
 		AppConfigurationEntry[] entries = configuration("login-config.ttl").getAppConfigurationEntry("LDAP");
 		Object factory = entries[0].getOptions().get(DelegatingLoginModule.FACTORY);

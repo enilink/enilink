@@ -42,23 +42,18 @@ import java.util.regex.Pattern;
  * </ul>
  * <p>
  * Example for standalone-mode <blockquote><code><pre>
- * eniLINK {
- *   org.eclipse.equinox.security.auth.module.ExtensionLoginModule required
- *     extensionId="net.enilink.platform.core.EnilinkLoginModule"
- *     mode="standalone";
- * };</pre></code></blockquote>
+ * &lt;#enilink&gt; config:login.name "eniLINK" ;
+ *   config:login.modules ( [ config:module.name "enilink" ; opt:mode "standalone" ] ) .
+ * </pre></code></blockquote>
  * <p>
  * Example for stacked mode with {@link net.enilink.platform.security.modules.UserMapLoginModule}, auto-register and
  * empty principal filter <blockquote><code><pre>
- * eniLINK {
- *   org.eclipse.equinox.security.auth.module.ExtensionLoginModule required
- *     extensionId="net.enilink.platform.security.UserMapLoginModule"
- *     userMap="[user1:pw1, user2:pw2]";
- *   org.eclipse.equinox.security.auth.module.ExtensionLoginModule required
- *     extensionId="net.enilink.platform.core.EnilinkLoginModule"
- *     autoRegister=true
- *     principalFilter="";
- * };</pre></code></blockquote>
+ * &lt;#usermap&gt; config:login.name "UserMap" ;
+ *   config:login.modules (
+ *     [ config:module.name "usermap" ; opt:userMap "[user1:pw1, user2:pw2]" ]
+ *     [ config:module.name "enilink" ; opt:autoRegister true ; opt:principalFilter "" ]
+ *   ) .
+ * </pre></code></blockquote>
  */
 public class EnilinkLoginModule implements LoginModule {
 	private Subject subject;

@@ -11,8 +11,6 @@ import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.core.runtime.jobs.ProgressProvider;
 import org.eclipse.equinox.app.IApplication;
 import org.eclipse.equinox.app.IApplicationContext;
-import org.eclipse.equinox.security.auth.ILoginContext;
-import org.eclipse.equinox.security.auth.LoginContextFactory;
 import org.eclipse.jface.dialogs.Dialog;
 import org.eclipse.jface.dialogs.ErrorDialog;
 import org.eclipse.jface.dialogs.MessageDialog;
@@ -35,10 +33,10 @@ import javax.security.auth.Subject;
 import javax.security.auth.callback.Callback;
 import javax.security.auth.callback.CallbackHandler;
 import javax.security.auth.callback.UnsupportedCallbackException;
+import javax.security.auth.login.LoginContext;
 import javax.security.auth.login.LoginException;
 import jakarta.servlet.http.HttpSession;
 import java.io.IOException;
-import java.net.URL;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -49,10 +47,10 @@ import java.util.Map;
 public class Application implements IApplication {
 	private static final String SUBJECT_KEY = "javax.security.auth.subject";
 
-	private static final Map<String, String> jaasConfigurations = new LinkedHashMap<>();
+	private static final Map<String, String> loginMethods = new LinkedHashMap<>();
 
 	static {
-		LoginUtil.getLoginMethods().forEach(m -> jaasConfigurations.put(m.getFirst(), m.getSecond()));
+		LoginUtil.getLoginMethods().forEach(m -> loginMethods.put(m.getFirst(), m.getSecond()));
 
 		// The following is a workaround for the case when JobManagerAdapter of RAP
 		// returns a null progress monitor. This may currently happen if a worker for a
@@ -90,7 +88,7 @@ public class Application implements IApplication {
 	 */
 	static class State {
 		String method;
-		ILoginContext context;
+		LoginContext context;
 		DelegatingCallbackHandler handler = new DelegatingCallbackHandler();
 	}
 
@@ -110,15 +108,15 @@ public class Application implements IApplication {
 
 		HttpSession session = RWT.getRequest().getSession(true);
 		Subject subject = (Subject) session.getAttribute(SUBJECT_KEY);
-		ILoginContext sCtx = null;
+		LoginContext sCtx = null;
 		boolean loginRequired = LoginUtil.REQUIRE_LOGIN || Boolean.TRUE.equals(session.getAttribute("login.requested"));
 		if (loginRequired && subject == null) {
 			String loginMethod = (String) session.getAttribute("login.method");
 			if (loginMethod == null) {
-				loginMethod = jaasConfigurations.keySet().iterator().next();
+				loginMethod = loginMethods.keySet().iterator().next();
 			}
 
-			display.setData("login.methods", jaasConfigurations.keySet());
+			display.setData("login.methods", loginMethods.keySet());
 			display.setData("login.method", loginMethod);
 
 			ImageDescriptor titleImageDesc = AbstractUIPlugin.imageDescriptorFromPlugin("net.enilink.platform.workbench", "/img/enilink/login_title.png");
@@ -137,15 +135,17 @@ public class Application implements IApplication {
 				if (loginState == null || !loginMethod.equals(loginState.method)) {
 					loginState = new State();
 					loginState.method = loginMethod;
-					URL cfgUrl = LoginUtil.getJaasConfigUrl();
-					loginState.context = LoginContextFactory.createContext(jaasConfigurations.get(loginState.method),
-							cfgUrl, loginState.handler);
 					session.setAttribute("login.state", loginState);
 				}
 				loginState.handler.delegate = new LoginDialog();
-				sCtx = loginState.context;
 
 				try {
+					// created here to show a failure, e.g. an unknown login method, in the dialog
+					if (loginState.context == null) {
+						loginState.context = LoginUtil.createLoginContext(loginMethods.get(loginState.method),
+								loginState.handler);
+					}
+					sCtx = loginState.context;
 					sCtx.login();
 					subject = sCtx.getSubject();
 				} catch (LoginException e) {
@@ -155,12 +155,6 @@ public class Application implements IApplication {
 						throw threadDeath;
 					}*/
 					if (!Boolean.TRUE.equals(display.getData("login.canceled"))) {
-						// required for Equinox security to retrieve the
-						// real cause for this exception
-						if (e.getCause() instanceof LoginException) {
-							e = (LoginException) e.getCause();
-						}
-
 						IStatus status = new Status(IStatus.ERROR, EnilinkWorkbenchPlugin.INSTANCE.getSymbolicName(), e.getMessage());
 						retry = ErrorDialog.openError(null, "Error", "Login failed", status) == Dialog.OK;
 					} else {

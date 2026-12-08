@@ -42,15 +42,15 @@ import net.enilink.platform.security.callbacks.BearerTokenCallback;
  * </ul>
  * <p>
  * Example: <blockquote><code><pre>
- * Bearer {
- *   org.eclipse.equinox.security.auth.module.ExtensionLoginModule required
- *     extensionId="net.enilink.platform.security.oidc.OidcLoginModule"
- *     jwksUrl="https://login.microsoftonline.com/&lt;tenant&gt;/discovery/v2.0/keys"
- *     issuer="https://login.microsoftonline.com/&lt;tenant&gt;/v2.0"
- *     audience="api://linkedfactory-pod"
- *     userClaim="oid"
- *     groupsClaim="roles";
- * };</pre></code></blockquote>
+ * &lt;#bearer&gt; config:login.name "Bearer" ;
+ *   config:login.modules ( [
+ *     config:module.name "oidc" ;
+ *     opt:jwksUrl "https://login.microsoftonline.com/&lt;tenant&gt;/discovery/v2.0/keys" ;
+ *     opt:issuer "https://login.microsoftonline.com/&lt;tenant&gt;/v2.0" ;
+ *     opt:audience "api://linkedfactory-pod" ;
+ *     opt:userClaim "oid" ;
+ *     opt:groupsClaim "roles" ] ) .
+ * </pre></code></blockquote>
  */
 public class OidcLoginModule implements LoginModule {
 	// login modules are created for each login, validators keep the fetched keys
