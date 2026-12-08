@@ -1,0 +1,35 @@
+@prefix config: <tag:enilink.net,2026:config/> .
+@prefix opt: <tag:enilink.net,2026:config/option/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+config:login
+    config:login.method <#accept>, <#stack> ;
+    config:login.bearer <#bearer> .
+
+<#accept> config:login.name "Accept" ; rdfs:label "Always accept" ;
+    config:login.modules ( [ config:module.name "accept" ] ) .
+
+<#stack> config:login.name "Stack" ;
+    config:login.modules (
+        [ config:module.name "reject" ; config:module.flag "sufficient" ;
+          opt:reason "first module" ]
+        [ config:module.name "accept" ; opt:enabled true ; opt:count 2 ]
+    ) .
+
+<#reject> config:login.name "Reject" ;
+    config:login.modules ( [ config:module.name "reject" ; opt:reason "rejected by test" ] ) .
+
+<#bearer> config:login.name "Bearer" ;
+    config:login.modules ( [ config:module.name "accept" ] ) .
+
+<#missing> config:login.name "Missing" ;
+    config:login.modules ( [ config:module.name "no-such-module" ] ) .
+
+<#invalidFlag> config:login.name "InvalidFlag" ;
+    config:login.modules ( [ config:module.name "accept" ; config:module.flag "mandatory" ] ) .
+
+<#ldap> config:login.name "LDAP" ;
+    config:login.modules (
+        [ config:module.name "com.sun.security.auth.module.LdapLoginModule" ;
+          opt:userProvider "ldaps://ldap.example.com:636/DC=example,DC=com" ]
+    ) .
