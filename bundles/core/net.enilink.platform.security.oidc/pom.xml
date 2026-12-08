@@ -23,6 +23,11 @@
 	<packaging>jar</packaging>
 	<dependencies>
 		<dependency>
+			<groupId>org.osgi</groupId>
+			<artifactId>org.osgi.service.component.annotations</artifactId>
+			<scope>provided</scope>
+		</dependency>
+		<dependency>
 			<groupId>net.enilink.platform</groupId>
 			<artifactId>net.enilink.platform.security</artifactId>
 			<version>${project.version}</version>
