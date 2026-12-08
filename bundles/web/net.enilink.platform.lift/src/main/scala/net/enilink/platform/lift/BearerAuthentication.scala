@@ -10,8 +10,7 @@ import javax.security.auth.login.LoginException
 import scala.jdk.OptionConverters._
 
 /**
- * Login with bearer tokens (RFC 6750) via the JAAS configuration from
- * [[LoginUtil.getBearerJaasConfigName]].
+ * Login with bearer tokens (RFC 6750) via the entry <code>login.bearer</code> of the login configuration.
  */
 object BearerAuthentication {
   private val BearerPrefix = "Bearer "

@@ -1,0 +1,50 @@
+# Examples for the login configuration in config.ttl.
+#
+# config:login.method lists the login methods for the browser and the
+# workbench. Without any, the method "eniLINK" with the user accounts of
+# eniLINK is available. config:login.bearer enables OAuth 2.0 bearer tokens.
+#
+# config:login.modules lists the login modules of an entry in call order.
+# config:module.name is "enilink", "usermap", "oidc" or the class of a JDK
+# login module. config:module.flag is "required" (default), "requisite",
+# "sufficient" or "optional". Properties with the prefix opt: are passed as
+# options to the module.
+
+@prefix config: <tag:enilink.net,2026:config/> .
+@prefix opt: <tag:enilink.net,2026:config/option/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+config:login
+	# config:login.bearer <#bearer> ;
+	config:login.method <#enilink>, <#ldap>, <#kerberos> .
+
+<#enilink> config:login.name "eniLINK" ; rdfs:label "eniLINK" ;
+	config:login.modules ( [ config:module.name "enilink" ; opt:mode "standalone" ] ) .
+
+# LDAP directory; users are registered in eniLINK on their first login
+<#ldap> config:login.name "LDAP" ; rdfs:label "LDAP" ;
+	config:login.modules (
+		[ config:module.name "com.sun.security.auth.module.LdapLoginModule" ;
+		  opt:userProvider "ldaps://ldap.example.com:636/DC=example,DC=com" ;
+		  opt:authIdentity "{USERNAME}@example.com" ;
+		  opt:userFilter "(&(objectClass=inetOrgPerson)(uid={USERNAME}))" ;
+		  opt:authzIdentity "{mail}" ]
+		[ config:module.name "enilink" ; opt:autoRegister true ]
+	) .
+
+<#kerberos> config:login.name "Kerberos" ; rdfs:label "Kerberos" ;
+	config:login.modules ( [
+		config:module.name "com.sun.security.auth.module.Krb5LoginModule" ;
+		opt:useTicketCache false ] ) .
+
+# OAuth 2.0 bearer tokens of an OpenID Connect provider, here Microsoft Entra ID;
+# the options are described in the Javadoc of OidcLoginModule
+#
+# <#bearer> config:login.name "Bearer" ;
+# 	config:login.modules ( [
+# 		config:module.name "oidc" ;
+# 		opt:jwksUrl "https://login.microsoftonline.com/TENANT_ID/discovery/v2.0/keys" ;
+# 		opt:issuer "https://login.microsoftonline.com/TENANT_ID/v2.0" ;
+# 		opt:audience "api://APPLICATION_ID" ;
+# 		opt:userClaim "oid" ;
+# 		opt:groupsClaim "roles" ] ) .

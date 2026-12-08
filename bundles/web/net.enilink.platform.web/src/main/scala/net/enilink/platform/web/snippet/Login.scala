@@ -13,13 +13,12 @@ import org.json4s.DefaultFormats
 import org.json4s.native.JsonMethods.{parseOpt, compact, render as renderJson}
 import net.liftweb.util.Helpers._
 import net.liftweb.util.{CssSel, Helpers}
-import org.eclipse.equinox.security.auth.{ILoginContext, LoginContextFactory}
 
 import java.io.IOException
 import java.util.Collections
 import javax.security.auth.Subject
 import javax.security.auth.callback._
-import javax.security.auth.login.LoginException
+import javax.security.auth.login.{LoginContext, LoginException}
 import scala.collection._
 import scala.compiletime.uninitialized
 import scala.jdk.CollectionConverters._
@@ -38,7 +37,7 @@ class Login {
   class State {
     var referer: Box[String] = Empty
     var method: String = uninitialized
-    var context: ILoginContext = uninitialized
+    var context: LoginContext = uninitialized
     var handler: DelegatingCallbackHandler = new DelegatingCallbackHandler
     var params: Map[String, List[String]] = Map.empty
   }
@@ -214,11 +213,9 @@ class Login {
             // but only within this application to avoid open redirects
             state.referer = (S.param("redirect") or S.referer) flatMap { r => if (r.startsWith(S.hostAndPath + "/")) Full(r) else Empty }
             state.method = currentMethod._2
-            state.context = LoginContextFactory.createContext(state.method, LoginUtil.getJaasConfigUrl, state.handler)
             loginState.set(Full(state))
             state
         }
-        val loginCtx = state.context
         // update handler, since the handle method is actually a closure over some variables of this snippet instance
         state.handler.delegate = new CallbackHandler {
           var stage = 0
@@ -273,6 +270,9 @@ class Login {
         }
 
         try {
+          // created here to show a failure, e.g. an unknown login method, in the form
+          if (state.context == null) state.context = LoginUtil.createLoginContext(state.method, state.handler)
+          val loginCtx = state.context
           loginCtx.login()
           try {
             saveSubjectToSession(loginCtx.getSubject)
@@ -290,16 +290,7 @@ class Login {
           case e: LoginException if requiresInput =>
             if (redirectTo != null) { loginDataVar.save(); S.redirectTo(redirectTo) }; null // user interaction required
           case e: LoginException =>
-            var cause = e
-            // required for Equinox security to retrieve the
-            // real cause for this exception
-            cause.getCause match {
-              case exception: LoginException =>
-                cause = exception
-              case _ =>
-            }
-
-            form = <div class="alert alert-danger"><div><strong>Login failed</strong></div>{ cause.getMessage }</div>
+            form = <div class="alert alert-danger"><div><strong>Login failed</strong></div>{ e.getMessage }</div>
             buttons = <button class="btn btn-primary" type="submit">Retry</button>
             null
         }

@@ -33,10 +33,10 @@ OpenID Connect provider such as Microsoft Entra ID or Keycloak, sent as
 `Authorization: Bearer <token>`. Each role in the token becomes a group, and Web ACL
 authorizations for these groups grant access to models.
 
-To enable it, add an entry named `Bearer` with the `OidcLoginModule` to the JAAS
-configuration. The default `jaas.conf` of `net.enilink.platform.core` contains a commented
-example; the options are described in the Javadoc of
-`net.enilink.platform.security.oidc.OidcLoginModule`.
+To enable it, add an entry with the login module `oidc` to the login configuration in
+`config.ttl` and refer to it with `config:login.bearer`. The file `config/login-examples.ttl`
+of `net.enilink.platform.core` contains a commented example; the options are described in the
+Javadoc of `net.enilink.platform.security.oidc.OidcLoginModule`.
 
 The https://linkedfactory.github.io/linkedfactory-pod/[LinkedFactory Pod documentation]
 describes a complete setup with Entra ID and Keycloak.

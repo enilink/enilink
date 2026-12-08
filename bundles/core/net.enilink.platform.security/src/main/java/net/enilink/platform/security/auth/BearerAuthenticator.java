@@ -37,7 +37,7 @@ import net.enilink.platform.security.callbacks.BearerTokenCallback;
  */
 public class BearerAuthenticator {
 	/**
-	 * Runs the JAAS login, e.g. via an Equinox <code>ILoginContext</code>.
+	 * Runs the JAAS login, e.g. via a {@link javax.security.auth.login.LoginContext}.
 	 */
 	@FunctionalInterface
 	public interface Login {

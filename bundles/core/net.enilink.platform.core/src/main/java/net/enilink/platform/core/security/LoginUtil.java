@@ -1,124 +1,62 @@
 package net.enilink.platform.core.security;
 
 import net.enilink.commons.util.Pair;
-import net.enilink.komma.core.IReference;
-import net.enilink.komma.core.URI;
-import net.enilink.komma.core.URIs;
-import net.enilink.platform.core.Config;
 import net.enilink.platform.core.UseService;
+import net.enilink.platform.core.jaas.LoginConfiguration;
+import net.enilink.platform.core.jaas.LoginService;
 import net.enilink.platform.security.auth.BearerAuthenticator;
-import net.enilink.vocab.rdfs.RDFS;
-import org.eclipse.equinox.security.auth.ILoginContext;
-import org.eclipse.equinox.security.auth.LoginContextFactory;
-import org.osgi.framework.FrameworkUtil;
 
-import javax.security.auth.login.Configuration;
-import java.net.MalformedURLException;
-import java.net.URISyntaxException;
-import java.net.URL;
-import java.security.NoSuchAlgorithmException;
-import java.security.URIParameter;
+import javax.security.auth.callback.CallbackHandler;
+import javax.security.auth.login.LoginContext;
+import javax.security.auth.login.LoginException;
 import java.time.Duration;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 public class LoginUtil {
-	static URI configURI = URIs.createURI("plugin://net.enilink.platform.core/Login/");
-
 	public static Boolean REQUIRE_LOGIN = "true".equalsIgnoreCase(System.getProperty("enilink.loginrequired"));
-
-	static final String DEFAULT_BEARER_JAAS_CONFIG_NAME = "Bearer";
 
 	static final Duration BEARER_MAX_CACHE_TIME = Duration.ofMinutes(5);
 
 	static final int BEARER_MAX_CACHE_SIZE = 10000;
 
-	public static URL getJaasConfigUrl() {
-		return new UseService<Config, URL>(Config.class) {
+	private static Optional<LoginConfiguration> getConfiguration() {
+		return Optional.ofNullable(new UseService<LoginService, LoginConfiguration>(LoginService.class) {
 			@Override
-			protected URL withService(Config config) {
-				return Optional.ofNullable(config.filter(configURI,
-						configURI.appendLocalPart("jaasConfigUrl"), null).objectString()).map(url -> {
-					try {
-						return new java.net.URI(url).toURL();
-					} catch (MalformedURLException | URISyntaxException e) {
-						return null;
-					}
-				}).orElse(FrameworkUtil.getBundle(getClass()).getResource("/config/jaas.conf"));
+			protected LoginConfiguration withService(LoginService service) {
+				return service.getConfiguration();
 			}
-		}.getResult();
+		}.getResult());
 	}
 
 	/**
-	 * Name of the JAAS configuration for bearer tokens, from
-	 * <code>Login/bearerJaasConfigName</code> in the configuration.
+	 * Creates a login context for an entry of the login configuration, e.g. a
+	 * login method.
 	 */
-	public static String getBearerJaasConfigName() {
-		return new UseService<Config, String>(Config.class) {
-			@Override
-			protected String withService(Config config) {
-				return Optional.ofNullable(config.filter(configURI,
-						configURI.appendLocalPart("bearerJaasConfigName"), null).objectString())
-						.orElse(DEFAULT_BEARER_JAAS_CONFIG_NAME);
-			}
-		}.getResult();
+	public static LoginContext createLoginContext(String name, CallbackHandler handler) throws LoginException {
+		LoginConfiguration configuration = getConfiguration()
+				.orElseThrow(() -> new LoginException("The login service is not available."));
+		return configuration.createContext(name, handler);
 	}
 
 	/**
-	 * Creates an authenticator for bearer tokens, or none if the JAAS
-	 * configuration has no entry for {@link #getBearerJaasConfigName()}. Then
-	 * bearer tokens are ignored as before.
+	 * Creates an authenticator for bearer tokens, or none if the login
+	 * configuration has no entry for them. Then bearer tokens are ignored.
 	 */
 	public static Optional<BearerAuthenticator> createBearerAuthenticator() {
-		String name = getBearerJaasConfigName();
-		URL jaasConfigUrl = getJaasConfigUrl();
-		if (!hasJaasConfigEntry(jaasConfigUrl, name)) {
-			return Optional.empty();
-		}
-		return Optional.of(new BearerAuthenticator(handler -> {
-			ILoginContext context = LoginContextFactory.createContext(name, jaasConfigUrl, handler);
-			context.login();
-			return context.getSubject();
-		}, BEARER_MAX_CACHE_TIME, BEARER_MAX_CACHE_SIZE));
+		return getConfiguration().flatMap(LoginConfiguration::getBearerEntry)
+				.map(name -> new BearerAuthenticator(handler -> {
+					LoginContext context = createLoginContext(name, handler);
+					context.login();
+					return context.getSubject();
+				}, BEARER_MAX_CACHE_TIME, BEARER_MAX_CACHE_SIZE));
 	}
 
-	static boolean hasJaasConfigEntry(URL jaasConfigUrl, String name) {
-		try {
-			// parses the same file format as Equinox
-			Configuration configuration = Configuration.getInstance("JavaLoginConfig",
-					new URIParameter(jaasConfigUrl.toURI()));
-			return configuration.getAppConfigurationEntry(name) != null;
-		} catch (NoSuchAlgorithmException | URISyntaxException e) {
-			throw new IllegalStateException("Cannot read JAAS configuration " + jaasConfigUrl, e);
-		}
-	}
-
+	/**
+	 * Returns label and name of the login methods.
+	 */
 	public static List<Pair<String, String>> getLoginMethods() {
-		return new UseService<Config, List<Pair<String, String>>>(Config.class) {
-			@Override
-			protected List<Pair<String, String>> withService(Config config) {
-				List<Pair<String, String>> methods = config.filter(configURI, configURI.appendLocalPart("loginModule"), null).objects().stream()
-						.filter(v -> v instanceof IReference).flatMap(module -> {
-							Optional<String> name = Optional.ofNullable(config.filter((IReference) module,
-									configURI.appendLocalPart("jaasConfigName"), null).objectString());
-							Optional<String> label = Optional.ofNullable(config.filter((IReference) module,
-									RDFS.PROPERTY_LABEL, null).objectString());
-
-							if (name.isPresent()) {
-								return Stream.of(name.map(n -> new Pair<>(label.orElse(n), n)).get());
-							} else {
-								return Stream.empty();
-							}
-						}).collect(Collectors.toList());
-				if (methods.isEmpty()) {
-					return Arrays.asList(new Pair<>("eniLINK", "eniLINK"));
-				} else {
-					return methods;
-				}
-			}
-		}.getResult();
+		return getConfiguration().map(LoginConfiguration::getLoginMethods).orElse(
+				List.of(new Pair<>(LoginConfiguration.DEFAULT_METHOD, LoginConfiguration.DEFAULT_METHOD)));
 	}
 }
