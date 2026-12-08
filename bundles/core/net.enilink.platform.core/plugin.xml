@@ -20,13 +20,6 @@
       </rule>
    </extension>
    <extension
-         id="EnilinkLoginModule"
-         point="org.eclipse.equinox.security.loginModule">
-      <loginModule
-            class="net.enilink.platform.core.jaas.EnilinkLoginModule">
-      </loginModule>
-   </extension>
-   <extension
          id="product"
          point="org.eclipse.core.runtime.products">
       <product
