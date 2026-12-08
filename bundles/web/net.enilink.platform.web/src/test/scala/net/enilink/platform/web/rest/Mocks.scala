@@ -87,6 +87,10 @@ class MockHttpServletRequest(url: String) extends net.liftweb.mocks.MockHttpServ
     def setReadListener(l: jakarta.servlet.ReadListener): Unit = ()
   }
 
+  // the Lift mock only returns the query string for GET requests unlike servlet containers
+  override def getQueryString(): String =
+    if (parameters.isEmpty) null else parameters.map { case (k, v) => if (v.isEmpty) k else k + "=" + v }.mkString("&")
+
   override def getInputStream(): ServletInputStream = {
     new MockServletInputStream(new ByteArrayInputStream(body))
   }
