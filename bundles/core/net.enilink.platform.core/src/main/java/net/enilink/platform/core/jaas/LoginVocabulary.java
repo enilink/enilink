@@ -2,12 +2,13 @@ package net.enilink.platform.core.jaas;
 
 import net.enilink.komma.core.URI;
 import net.enilink.komma.core.URIs;
+import net.enilink.platform.core.ConfigVocabulary;
 
 /**
  * Terms of the login configuration in config.ttl.
  */
 public interface LoginVocabulary {
-	String NAMESPACE = "tag:enilink.net,2026:config/";
+	String NAMESPACE = ConfigVocabulary.NAMESPACE;
 
 	/**
 	 * Options of a login module are properties in this namespace, the local name
