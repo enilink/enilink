@@ -15,7 +15,7 @@ public interface ConfigVocabulary {
 	 * The textual namespace for configuration keys.
 	 * This value is used as the base for constructing configuration URIs.
 	 */
-	String NAMESPACE = "enilink:config/";
+	String NAMESPACE = "tag:enilink.net,2026:config/";
 
 	/**
 	 * The configuration namespace {@link URI}.
