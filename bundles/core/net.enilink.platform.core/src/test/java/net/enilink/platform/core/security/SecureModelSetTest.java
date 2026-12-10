@@ -31,8 +31,11 @@ import org.junit.Before;
 import org.junit.Test;
 
 import javax.security.auth.Subject;
+import java.io.ByteArrayInputStream;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletionException;
 
@@ -597,6 +600,64 @@ public class SecureModelSetTest {
 		auth.getAclMode()
 				.add(em.find(mode, net.enilink.vocab.rdfs.Class.class));
 		return auth;
+	}
+
+	/**
+	 * Loads the given Turtle data into a model as the given user.
+	 */
+	protected void load(URI user, IModel model, String turtle) {
+		Subject.callAs(SecurityUtil.subjectForUser(user), () -> {
+			model.load(new ByteArrayInputStream(turtle.getBytes(StandardCharsets.UTF_8)),
+					Collections.singletonMap(IModel.OPTION_MIME_TYPE, "text/turtle"));
+			return null;
+		});
+	}
+
+	protected boolean contains(IModel model, URI subject) {
+		return Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT,
+				() -> model.getManager().hasMatch(subject, null, null));
+	}
+
+	protected void assertLoadDenied(URI user, IModel model, String turtle) {
+		try {
+			load(user, model, turtle);
+			exceptionExpected();
+		} catch (CompletionException e) {
+			Assert.assertTrue(String.valueOf(e.getCause()),
+					e.getCause() instanceof AccessDeniedException);
+		}
+	}
+
+	@Test
+	public void testLoadChecksModelAcls() {
+		URI s = URIs.createURI("urn:load-test");
+		String turtle = "<urn:load-test> <urn:p> \"v\" .";
+
+		// alice may only read model1
+		assertLoadDenied(alice, model1, turtle);
+		Assert.assertFalse(contains(model1, s));
+
+		// alice may write model2
+		load(alice, model2, turtle);
+		Assert.assertTrue(contains(model2, s));
+	}
+
+	@Test
+	public void testLoadChecksResourceAclsInRestrictedMode() {
+		URI carlsResource = URIs.createURI("urn:carls-resource");
+		Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () -> {
+			// carl may write carlsResource in model1
+			createAcl(model1.getManager(), carl, carlsResource, WEBACL.MODE_WRITE);
+			return null;
+		});
+
+		// carl has only restricted write access to model1
+		load(carl, model1, "<urn:carls-resource> <urn:p> \"v\" .");
+		Assert.assertTrue(contains(model1, carlsResource));
+
+		URI other = URIs.createURI("urn:other-resource");
+		assertLoadDenied(carl, model1, "<urn:other-resource> <urn:p> \"v\" .");
+		Assert.assertFalse(contains(model1, other));
 	}
 
 	Authorization createAcl(IEntityManager em, IReference agent,

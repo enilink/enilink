@@ -68,6 +68,17 @@ public abstract class SecureModelSetSupport implements IModelSet.Internal, ISecu
 		modules.add(compoundModule);
 	}
 
+	/**
+	 * Ensures that the data managers used by models to change their data, for
+	 * example when loading them, check the access rights of the current user.
+	 */
+	@ParameterTypes({})
+	public IDataManager createDataManager(MethodInvocation invocation)
+			throws Throwable {
+		return new SecureDataManager(getBehaviourDelegate(),
+				(IDataManager) invocation.proceed());
+	}
+
 	public void init(Injector injector) {
 		metaDataListener.set(new INotificationListener<INotification>() {
 			NotificationFilter<INotification> filter = NotificationFilter

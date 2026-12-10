@@ -5,7 +5,7 @@ import net.enilink.komma.model.{IModel, ModelPlugin}
 import net.enilink.platform.core.security.{AccessDeniedException, ISecureModelSet, SecurityUtil}
 import net.enilink.platform.lift.rest.CorsHelper
 import net.enilink.platform.lift.util.{Globals, ModelAccess, NotAllowedModel}
-import net.enilink.vocab.acl.WEBACL
+import net.enilink.vocab.acl.{ENILINKACL, WEBACL}
 import net.liftweb.common.Box.{box2Option, option2Box}
 import net.liftweb.common.{Box, Empty, Failure, Full}
 import net.liftweb.http.rest.RestHelper
@@ -130,11 +130,11 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
   /**
    * Write modes that allow adding statements to a model with [[IModel#load]].
    *
-   * WriteRestricted is not included: KOMMA's `load` doesn't write through the
-   * `SecureDataManager` (see komma/komma#55), so its checks per statement
-   * wouldn't be applied.
+   * [[IModel#load]] writes through the `SecureDataManager`, which checks each
+   * statement in WriteRestricted mode.
    */
-  val appendModes: Set[IReference] = Set(WEBACL.MODE_WRITE, WEBACL.MODE_CONTROL, WEBACL.MODE_APPEND)
+  val appendModes: Set[IReference] = Set(WEBACL.MODE_WRITE, WEBACL.MODE_CONTROL, WEBACL.MODE_APPEND,
+    ENILINKACL.MODE_WRITERESTRICTED)
 
   /** Write modes that allow replacing or deleting all statements of a model. */
   val modifyModes: Set[IReference] = Set(WEBACL.MODE_WRITE, WEBACL.MODE_CONTROL)
