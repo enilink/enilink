@@ -1,13 +1,15 @@
 package net.enilink.platform.web.rest
 
-import net.enilink.komma.core.{KommaException, URI, URIs}
+import net.enilink.komma.core.{IReference, KommaException, URI, URIs}
 import net.enilink.komma.model.{IModel, ModelPlugin}
+import net.enilink.platform.core.security.{AccessDeniedException, ISecureModelSet, SecurityUtil}
 import net.enilink.platform.lift.rest.CorsHelper
 import net.enilink.platform.lift.util.{Globals, ModelAccess, NotAllowedModel}
+import net.enilink.vocab.acl.WEBACL
 import net.liftweb.common.Box.{box2Option, option2Box}
 import net.liftweb.common.{Box, Empty, Failure, Full}
 import net.liftweb.http.rest.RestHelper
-import net.liftweb.http.{ContentType, LiftResponse, OutputStreamResponse, Req, S}
+import net.liftweb.http.{ContentType, InMemoryResponse, LiftResponse, OutputStreamResponse, Req, S}
 import org.eclipse.core.runtime.content.{IContentDescription, IContentType}
 import org.eclipse.core.runtime.{Platform, QualifiedName}
 
@@ -125,14 +127,37 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
     }
   }
 
-  def uploadRdf(r: Req, modelUri: URI, contentDescription: IContentDescription, in: InputStream): Box[LiftResponse] = {
+  /**
+   * Write modes that allow adding statements to a model with [[IModel#load]].
+   *
+   * WriteRestricted is not included: KOMMA's `load` doesn't write through the
+   * `SecureDataManager` (see komma/komma#55), so its checks per statement
+   * wouldn't be applied.
+   */
+  val appendModes: Set[IReference] = Set(WEBACL.MODE_WRITE, WEBACL.MODE_CONTROL, WEBACL.MODE_APPEND)
+
+  /** Write modes that allow replacing or deleting all statements of a model. */
+  val modifyModes: Set[IReference] = Set(WEBACL.MODE_WRITE, WEBACL.MODE_CONTROL)
+
+  /** Tests if the current user may write to the given model with one of the given modes. */
+  def mayWrite(model: IModel, modes: Set[IReference]): Boolean = model.getModelSet match {
+    case sms: ISecureModelSet =>
+      val agents = SecurityUtil.getAgents(Globals.contextUser.vend.getURI)
+      Option(SecurityUtil.writeModeFor(sms, model.getURI, agents)).exists(modes.contains)
+    case _ => true // this is not a secure model set
+  }
+
+  def uploadRdf(r: Req, modelUri: URI, contentDescription: IContentDescription, in: InputStream,
+                modes: Set[IReference] = appendModes): Box[LiftResponse] = {
     getOrCreateModel(modelUri) map {
       case NotAllowedModel(_) => denied(r, modelUri)
+      case model if !mayWrite(model, modes) => forbidden(r, modelUri)
       case model =>
         try {
           model.load(in, Map(IModel.OPTION_CONTENT_DESCRIPTION -> contentDescription).asJava)
           OkResponse()
         } catch {
+          case _: AccessDeniedException => forbidden(r, modelUri)
           case ke : KommaException => BadRequestResponse(ke.getMessage)
           // this is likely some problem that is not related to the data
           case _ : IOException => InternalServerErrorResponse()
@@ -143,36 +168,54 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
   def clearModel(r: Req, modelUri: URI): Box[LiftResponse] = {
     getModel(modelUri) map {
       case NotAllowedModel(_) => denied(r, modelUri)
+      case model if !mayWrite(model, modifyModes) => forbidden(r, modelUri)
       case model =>
-        // model exists, clear it
-        model.getManager.clear()
-        model.unloadManager()
-        OkResponse()
+        try {
+          // model exists, clear it
+          model.getManager.clear()
+          model.unloadManager()
+          OkResponse()
+        } catch {
+          case _: AccessDeniedException => forbidden(r, modelUri)
+        }
     } orElse Full(OkResponse()) // also return OK if model does not exist
   }
 
   def deleteModel(r: Req, modelUri: URI): Box[LiftResponse] = {
     getModel(modelUri).dmap(Full(missing(r, modelUri)): Box[LiftResponse]) {
       case model@NotAllowedModel(_) => Full(denied(r, model.getURI))
+      case model if !mayWrite(model, modifyModes) => Full(forbidden(r, model.getURI))
       case model =>
         val modelSet = model.getModelSet
         val changeSupport = modelSet.getDataChangeSupport
         try {
-          changeSupport.setEnabled(null, false)
-          model.getManager.clear()
-        } finally {
-          changeSupport.setEnabled(null, true)
+          try {
+            changeSupport.setEnabled(null, false)
+            model.getManager.clear()
+          } finally {
+            changeSupport.setEnabled(null, true)
+          }
+          model.unload()
+          modelSet.getModels.remove(model)
+          modelSet.getMetaDataManager.remove(model)
+          Full(OkResponse())
+        } catch {
+          case _: AccessDeniedException => Full(forbidden(r, model.getURI))
         }
-        model.unload()
-        modelSet.getModels.remove(model)
-        modelSet.getMetaDataManager.remove(model)
-        Full(OkResponse())
     }
   }
 
   /** Response for a model that the current user may not read. */
   protected def denied(r: Req, modelUri: URI): LiftResponse =
     ModelAccess.response(ModelAccess.denial(r), modelUri, responseHeaders)
+
+  /**
+   * Response for a model that the current user may read but not change. Anonymous users are asked to log in.
+   */
+  protected def forbidden(r: Req, modelUri: URI): LiftResponse =
+    if (ModelAccess.isAnonymous) ModelAccess.response(ModelAccess.Denial.Unauthorized, modelUri, responseHeaders)
+    else InMemoryResponse(s"Changing the model $modelUri has been denied.".getBytes("UTF-8"),
+      ("Content-Type" -> "text/plain; charset=utf-8") :: responseHeaders, responseCookies, 403)
 
   /** Response for a model that doesn't exist. */
   protected def missing(r: Req, modelUri: URI): LiftResponse =
@@ -199,7 +242,7 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
                 }
                 inputStream.flatMap { in =>
                   try {
-                    uploadRdf(req, getModelUri(req), cd, in)
+                    uploadRdf(req, getModelUri(req), cd, in, modifyModes)
                   } finally {
                     in.close()
                   }
@@ -230,6 +273,7 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
                 val modelUri = getModelUri(req)
                 getOrCreateModel(modelUri) map {
                   case NotAllowedModel(_) => denied(req, modelUri)
+                  case model if !mayWrite(model, appendModes) => forbidden(req, modelUri)
                   case model =>
                     // individually upload each file but stop at first error
                     req.uploadedFiles.foldLeft(Empty: Box[LiftResponse]) { case (prevErrorResponse, f) =>
@@ -246,12 +290,13 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
                             val in = f.fileStream
                             try {
                               model.load(in, Map(IModel.OPTION_CONTENT_DESCRIPTION -> contentType.getDefaultDescription).asJava)
+                              Empty
                             } catch {
+                              case _: AccessDeniedException => Full(forbidden(req, modelUri))
                               case _: IOException => Full(InternalServerErrorResponse())
                             } finally {
                               in.close()
                             }
-                            prevErrorResponse
                           case _ => Full(UnsupportedMediaTypeResponse())
                         }
                       }
