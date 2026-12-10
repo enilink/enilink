@@ -6,7 +6,7 @@ import net.enilink.komma.model.*
 import net.enilink.platform.core.security.{ISecureEntity, SecureEntitySupport, SecureModelSetSupport, SecurityUtil}
 import net.enilink.platform.lift.util.Globals
 import net.enilink.platform.security.auth.AuthModule
-import net.enilink.vocab.acl.{Authorization, WEBACL}
+import net.enilink.vocab.acl.{Authorization, ENILINKACL, WEBACL}
 import net.enilink.vocab.foaf.Agent
 import net.enilink.vocab.rdf.RDF
 import net.enilink.vocab.rdfs.Resource
@@ -61,13 +61,17 @@ class SecureModelsRestTest {
   val reader: URI = SecurityUtil.usernameToUri("reader")
   val appender: URI = SecurityUtil.usernameToUri("appender")
   val writer: URI = SecurityUtil.usernameToUri("writer")
+  val restricted: URI = SecurityUtil.usernameToUri("restricted")
   val stranger: URI = SecurityUtil.usernameToUri("stranger")
 
   val existing = new Statement(URIs.createURI("urn:x"), URIs.createURI("urn:p"), new Literal("x"))
   val uploaded = new Statement(URIs.createURI("urn:y"), URIs.createURI("urn:p"), new Literal("y"))
   val uploadedTurtle = """<urn:y> <urn:p> "y" ."""
 
-  /** Creates a model with one statement that `reader` may read, `appender` may append to and `writer` may write. */
+  /**
+   * Creates a model with one statement that `reader` may read, `appender` may append to, `writer` may write and
+   * `restricted` may write in WriteRestricted mode.
+   */
   def createModel(name: String): URI = {
     val uri = URIs.createURI("http://foo.com/models/" + name)
     modelSet.createModel(uri)
@@ -77,6 +81,7 @@ class SecureModelsRestTest {
     createAcl(em, appender, uri, WEBACL.MODE_APPEND)
     createAcl(em, writer, uri, WEBACL.MODE_READ)
     createAcl(em, writer, uri, WEBACL.MODE_WRITE)
+    createAcl(em, restricted, uri, ENILINKACL.MODE_WRITERESTRICTED)
     withDataManager(_.add(List(existing).asJava, uri))
     uri
   }
@@ -181,6 +186,22 @@ class SecureModelsRestTest {
 
     assertEquals(200, status(request(writer, "DELETE", model)))
     assertFalse(contains(model, uploaded))
+  }
+
+  @Test
+  def restrictedWriterCanPostOnlyAboutWritableResources(): Unit = {
+    val model = createModel("restricted")
+    // restricted may write the resource of the uploaded statement
+    Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () =>
+      createAcl(modelSet.getModel(model, false).getManager, restricted, uploaded.getSubject, WEBACL.MODE_WRITE))
+
+    assertEquals(200, status(request(restricted, "POST", model, Some(uploadedTurtle))))
+    assertTrue(contains(model, uploaded))
+
+    // the existing resource has no ACL for restricted
+    val denied = new Statement(existing.getSubject, existing.getPredicate, new Literal("z"))
+    assertEquals(403, status(request(restricted, "POST", model, Some("""<urn:x> <urn:p> "z" ."""))))
+    assertFalse(contains(model, denied))
   }
 
   @Test
