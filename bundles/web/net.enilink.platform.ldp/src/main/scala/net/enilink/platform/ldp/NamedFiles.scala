@@ -3,7 +3,9 @@ package net.enilink.platform.ldp
 import net.enilink.komma.core.*
 import net.enilink.komma.model.IModel
 import net.enilink.platform.core.blobs.FileStore
+import net.enilink.platform.core.security.SecurityUtil
 import net.enilink.platform.lift.util.Globals
+import net.enilink.vocab.acl.WEBACL
 import net.enilink.vocab.rdf.RDF
 import net.enilink.vocab.xmlschema.XMLSCHEMA
 
@@ -12,6 +14,7 @@ import java.nio.charset.{CharacterCodingException, CodingErrorAction, StandardCh
 import java.nio.ByteBuffer
 import java.text.Normalizer
 import java.time.Instant
+import javax.security.auth.Subject
 import scala.jdk.CollectionConverters.*
 
 /**
@@ -20,13 +23,20 @@ import scala.jdk.CollectionConverters.*
  * A named file is a resource of the model that points to an attachment (see [[Attachments]]):
  * {{{
  * <{M}#files/restart.txt> a ldp:NonRDFSource ;
- *     dcterms:title "restart.txt" ;
+ *     dcterms:title "restart.txt" ; dcterms:format "text/plain" ;
  *     dcterms:identifier <blobs:sha256-…> ;
  *     dcterms:created "…"^^xsd:dateTime ; dcterms:modified "…"^^xsd:dateTime ; dcterms:creator <user> .
  * }}}
  *
  * Users who can write the model may change this resource by other means, e.g. with SPARQL. Only content with a
  * valid attachment proof in the model is regarded as the content of a named file.
+ *
+ * The title and format belong to the named file, not to its content, which may be shared with other named files
+ * or resources and keeps the metadata it was first attached with.
+ *
+ * In WriteRestricted mode, users may only change resources that they have an ACL for, which nobody has for a new
+ * named file. So a new named file is written as the system user if the current user may write the model in that
+ * mode, and the user becomes its owner with `<file> acl:owner <user>`, like for attachments.
  */
 object NamedFiles {
   val DCTERMS_MODIFIED: URI = DCTERMS.DCTERMS.appendSegment("modified")
@@ -35,7 +45,7 @@ object NamedFiles {
   private val MAX_LENGTH = 255
 
   /** A named file of a model with its current content, if that is attached to the model. */
-  case class NamedFile(name: String, resource: URI, content: Option[URI]) {
+  case class NamedFile(name: String, resource: URI, content: Option[URI], contentType: Option[String]) {
     def key: Option[String] = content.flatMap(Attachments.keyOf)
   }
 
@@ -117,7 +127,9 @@ object NamedFiles {
       val resource = iri(model.getURI, name)
       val content = Attachments.contentOf(model, resource).filter(Attachments.isAttached(model, _))
         .flatMap(c => Option(c.getURI)).sortBy(_.toString).headOption
-      Some(NamedFile(name, resource, content))
+      val contentType = model.getManager.matchAsserted(resource, DCTERMS.DCTERMS_PROPERTY_FORMAT, null).toList
+        .asScala.map(_.getObject).collectFirst { case l: ILiteral => l.getLabel }
+      Some(NamedFile(name, resource, content, contentType))
     }
 
   /** The named files of the model, sorted by name. */
@@ -138,18 +150,20 @@ object NamedFiles {
     val resource = iri(model.getURI, name)
     val created = !exists(model, name)
     val blob = Attachments.blobUri(key).openOrThrowException("keys returned by the file store are valid")
+    // decided before changing anything, since in restricted write modes changes are only applied on commit
+    val asSystem = created && Attachments.isWriteRestricted(model) && !manager.hasMatchAsserted(resource, null, null)
     // the content is attached through the named file's dcterms:identifier, not to the model itself, so that it is
-    // detached again once no named file or other resource refers to it
-    Attachments.attach(model, key, contentType, name, size, directly = false)
+    // detached again once no named file or other resource refers to it; the metadata of content that is attached
+    // already is kept, since it may be shared
+    Attachments.attach(model, key, contentType, name, size, directly = false, updateMetadata = false)
     val previous = Attachments.contentOf(model, resource).filter(_ != blob)
     // decided before the changes, since in restricted write modes they are only applied on commit
     Attachments.detachUnreferenced(model, previous,
       s => s.getSubject == resource && s.getPredicate == DCTERMS.DCTERMS_PROPERTY_IDENTIFIER)
-    manager.remove(List(DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, DCTERMS.DCTERMS_PROPERTY_TITLE, DCTERMS_MODIFIED)
-      .map(p => new StatementPattern(resource, p, null)).asJava)
     val now = new Literal(Instant.now.toString, XMLSCHEMA.TYPE_DATETIME)
-    manager.add((List(
+    val stmts = List(
       new Statement(resource, DCTERMS.DCTERMS_PROPERTY_TITLE, new Literal(name)),
+      new Statement(resource, DCTERMS.DCTERMS_PROPERTY_FORMAT, new Literal(contentType)),
       new Statement(resource, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, blob),
       new Statement(resource, DCTERMS_MODIFIED, now)) ++
       (if (created) List(
@@ -157,14 +171,21 @@ object NamedFiles {
         new Statement(resource, DCTERMS.DCTERMS_PROPERTY_CREATED, now)) ++
         Option(Globals.contextUser.vend).filter(_ != Globals.UNKNOWN_USER)
           .map(user => new Statement(resource, Attachments.DCTERMS_CREATOR, user)).toList
-      else Nil)).asJava)
+      else Nil)
+    if (asSystem) {
+      val owner = new Statement(resource, WEBACL.PROPERTY_OWNER, SecurityUtil.getUser)
+      Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () => manager.add((owner :: stmts).asJava))
+    } else {
+      manager.remove(List(DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, DCTERMS.DCTERMS_PROPERTY_TITLE,
+        DCTERMS.DCTERMS_PROPERTY_FORMAT, DCTERMS_MODIFIED).map(p => new StatementPattern(resource, p, null)).asJava)
+      manager.add(stmts.asJava)
+    }
     created
   }
 
   /**
    * Removes the named file. Its content is detached if nothing else in the model refers to it and it isn't attached
-   * to the model itself with `files:attachedTo`. Callers should run
-   * this in a transaction.
+   * to the model itself with `files:attachedTo`. Callers should run this in a transaction.
    */
   def delete(model: IModel, name: String): Unit = {
     val resource = iri(model.getURI, name)
