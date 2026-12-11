@@ -122,10 +122,12 @@ object Attachments {
    *
    * @param directly `true` if the file is attached to the model itself, which is recorded with a `files:attachedTo`
    *                 link to the model, `false` if it is only the content of a resource that refers to it
+   * @param updateMetadata `false` to keep the title and format of a record that exists already, e.g. if the content
+   *                 is attached as that of a resource that has its own title and format
    * @return `true` if the file was newly attached, `false` if only its metadata was updated
    */
   def attach(model: IModel, key: String, contentType: String, fileName: String, size: Long,
-             directly: Boolean): Boolean = {
+             directly: Boolean, updateMetadata: Boolean = true): Boolean = {
     val blob = blobUri(key).openOrThrowException("keys returned by the file store are valid")
     val manager = model.getManager
     // everything is decided before changing anything, since in restricted write modes changes are only applied
@@ -137,14 +139,15 @@ object Attachments {
     val asSystem = !existing && isWriteRestricted(model) &&
       manager.matchAsserted(blob, null, null).toList.asScala.forall(s => invalidRecordProperties.contains(s.getPredicate))
     val removed =
-      if (existing) replacedProperties.map(p => new StatementPattern(blob, p, null))
+      if (existing) (if (updateMetadata) replacedProperties.map(p => new StatementPattern(blob, p, null)) else Nil)
       else if (invalidRecord) new StatementPattern(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE) ::
         recordProperties.map(p => new StatementPattern(blob, p, null))
       else Nil
-    val stmts = List(
+    val metadata = if (existing && !updateMetadata) Nil else List(
       new Statement(blob, DCTERMS.DCTERMS_PROPERTY_FORMAT, new Literal(contentType)),
       new Statement(blob, DCTERMS.DCTERMS_PROPERTY_TITLE, new Literal(Option(fileName).getOrElse(key))),
-      new Statement(blob, DCTERMS_EXTENT, new Literal(size.toString, XMLSCHEMA.TYPE_LONG))) ++
+      new Statement(blob, DCTERMS_EXTENT, new Literal(size.toString, XMLSCHEMA.TYPE_LONG)))
+    val stmts = metadata ++
       (if (existing) Nil else List(
         new Statement(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
         new Statement(blob, DCTERMS.DCTERMS_PROPERTY_CREATED, new Literal(Instant.now.toString, XMLSCHEMA.TYPE_DATETIME)),
@@ -162,13 +165,13 @@ object Attachments {
       })
     } else {
       if (removed.nonEmpty) manager.remove(removed.asJava)
-      manager.add(stmts.asJava)
+      if (stmts.nonEmpty) manager.add(stmts.asJava)
     }
     !existing
   }
 
   /** Tests if the current user, who must be known, may write the model only in WriteRestricted mode. */
-  private def isWriteRestricted(model: IModel): Boolean = model.getModelSet match {
+  private[ldp] def isWriteRestricted(model: IModel): Boolean = model.getModelSet match {
     case sms: ISecureModelSet => SecurityUtil.getUser != SecurityUtil.UNKNOWN_USER &&
       SecurityUtil.writeModeFor(sms, model.getURI, SecurityUtil.getAgents) == ENILINKACL.MODE_WRITERESTRICTED
     case _ => false
@@ -200,6 +203,10 @@ object Attachments {
    * Call this before making the changes that `removed` describes, in the same transaction: in restricted write modes
    * changes are only applied on commit, so the removed statements would otherwise still count as references.
    *
+   * In WriteRestricted mode, the records are removed as the system user, since they may belong to others: a record
+   * that nothing refers to anymore would otherwise still grant access to the content. Whether the changes that
+   * `removed` describes are allowed is still checked with the user's own rights on commit.
+   *
    * @param removed tests if a statement of the model is removed in this transaction
    */
   def detachUnreferenced(model: IModel, blobs: Iterable[IReference], removed: IStatement => Boolean): Unit = {
@@ -208,7 +215,11 @@ object Attachments {
       keyOf(blob).isDefined && manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE) &&
         !manager.hasMatchAsserted(blob, PROPERTY_ATTACHED_TO, model.getURI) && !isReferenced(model, blob, removed)
     }
-    for (blob <- unreferenced) manager.remove(List(new StatementPattern(blob, null, null)).asJava)
+    if (unreferenced.nonEmpty) {
+      val records = unreferenced.map(blob => new StatementPattern(blob, null, null)).asJava
+      if (isWriteRestricted(model)) Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () => manager.remove(records))
+      else manager.remove(records)
+    }
   }
 
   /** Tests if a statement of the model that is not removed refers to the blob, apart from ACLs for it. */

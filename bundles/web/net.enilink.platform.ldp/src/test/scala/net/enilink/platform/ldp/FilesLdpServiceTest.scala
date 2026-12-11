@@ -485,6 +485,42 @@ class FilesLdpServiceTest {
   }
 
   @Test
+  def namedFilesKeepMetadataOfSharedContent(): Unit = {
+    val data = "shared metadata"
+    val uploaded = request("POST", baseUrl, model(), Map("Slug" -> List("report.pdf")),
+      data.getBytes(StandardCharsets.UTF_8), "application/pdf")
+    assertEquals(201, code(uploaded), text(uploaded))
+    val key = keyOf(header(uploaded, "Location").head)
+    assertEquals(201, code(putNamed("copy.bin", data, ct = "application/octet-stream")))
+
+    val byKey = request("GET", baseUrl + "/" + key, model())
+    assertEquals(data, text(byKey))
+    assertTrue(header(byKey, "Content-Type").exists(_.startsWith("application/pdf")), header(byKey, "Content-Type").toString)
+    assertTrue(header(byKey, "Content-Disposition").exists(_.contains("report.pdf")), header(byKey, "Content-Disposition").toString)
+
+    val byName = getNamed("copy.bin")
+    assertEquals(data, text(byName))
+    assertTrue(header(byName, "Content-Type").exists(_.startsWith("application/octet-stream")), header(byName, "Content-Type").toString)
+    assertTrue(header(byName, "Content-Disposition").exists(_.contains("copy.bin")), header(byName, "Content-Disposition").toString)
+  }
+
+  @Test
+  def starPreconditionsRegardNamesWithoutAttachedContent(): Unit = {
+    val name = "unattached.txt"
+    val resource = NamedFiles.iri(modelUri, name)
+    val foreign = sha256Key("never attached")
+    write(modelUri,
+      new Statement(resource, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
+      new Statement(resource, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, URIs.createURI("blobs:" + foreign)))
+    assertEquals(404, code(getNamed(name)))
+    // the name exists, although its content isn't served
+    assertEquals(412, code(putNamed(name, "x", Map("If-None-Match" -> List("*")))))
+    assertEquals(412, code(putNamed(name, "x", Map("If-Match" -> List(quoted(foreign))))))
+    assertEquals(200, code(putNamed(name, "now attached", Map("If-Match" -> List("*")))))
+    assertEquals("now attached", text(getNamed(name)))
+  }
+
+  @Test
   def conditionalPuts(): Unit = {
     val key = sha256Key("conditional v1")
     assertEquals(412, code(putNamed("conditional.txt", "x", Map("If-Match" -> List("*")))))

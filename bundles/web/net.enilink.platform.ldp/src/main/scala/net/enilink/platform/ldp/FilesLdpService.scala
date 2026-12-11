@@ -184,16 +184,20 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
       case Left(msg) => FileService.problem(400, "Invalid name", msg)
       case Right(name) =>
         if (t.head_? || t.get_?) withModel(req, write = false)(getNamed(name, req, _))
-        else if (t.put_?) FileService.requireUploadPermission(withModel(req, write = true)(putNamed(name, req, _)))
-        else withModel(req, write = true)(deleteNamed(name, req, _))
+        else if (t.put_?) FileService.requireSameOrigin(req) {
+          FileService.requireUploadPermission(withModel(req, write = true)(putNamed(name, req, _)))
+        }
+        else FileService.requireSameOrigin(req)(withModel(req, write = true)(deleteNamed(name, req, _)))
     }
   }
 
   /** Serves the current content of a named file, with its key as ETag and its key URL as Content-Location. */
   protected def getNamed(name: String, req: Req, model: IModel): LiftResponse =
-    NamedFiles.get(model, name).flatMap(_.key) match {
-      case Some(key) =>
-        val meta = attachment(model, key).getOrElse(FileMeta(null, name)).copy(fileName = name)
+    NamedFiles.get(model, name).flatMap(f => f.key.map(_ -> f)) match {
+      case Some((key, file)) =>
+        // the format of the named file takes precedence over that of its content, which may be shared
+        val contentType = file.contentType.orElse(attachment(model, key).flatMap(m => Option(m.contentType))).orNull
+        val meta = FileMeta(contentType, name)
         val links = linkHeader(List(LDP.TYPE_NONRDFSOURCE, LDP.TYPE_RESOURCE).sortBy(_.toString))
         val up = s"""<${containerUrl(req, model.getURI)}>; rel="up""""
         FileService.serveFile(key, req, req.requestType.head_?, meta,
@@ -231,21 +235,23 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
     }
 
   /**
-   * Checks `If-Match` and `If-None-Match` against the key of the current content (RFC 9110). A named file whose
-   * content isn't attached to the model counts as missing.
+   * Checks `If-Match` and `If-None-Match` (RFC 9110): `*` matches if the named file exists, other entity tags are
+   * compared with the key of its current content, which has no entity tag if it isn't attached to the model.
    */
   private def checkPreconditions(req: Req, model: IModel, name: String): Unit = {
-    val current = NamedFiles.get(model, name).flatMap(_.key).map(etag)
+    val exists = NamedFiles.exists(model, name)
+    val current = if (exists) NamedFiles.get(model, name).flatMap(_.key).map(etag) else None
     def tags(header: String) = header.split(",").iterator.map(_.trim).toList
     val ifMatch = req.header("If-Match").toOption.forall { h =>
-      current.exists(c => tags(h).exists(t => t == "*" || t == c)) // strong comparison
+      tags(h).exists(t => if (t == "*") exists else current.contains(t)) // strong comparison
     }
     val ifNoneMatch = req.header("If-None-Match").toOption.forall { h =>
-      current.forall(c => !tags(h).exists(t => t == "*" || t.stripPrefix("W/") == c)) // weak comparison
+      !tags(h).exists(t => if (t == "*") exists else current.contains(t.stripPrefix("W/"))) // weak comparison
     }
     if (!ifMatch || !ifNoneMatch) {
       throw new ProblemException(412, "Precondition failed",
-        current.fold(s"File '$name' doesn't exist.")(c => s"File '$name' has the ETag $c."))
+        if (!exists) s"File '$name' doesn't exist."
+        else current.fold(s"File '$name' has no content.")(c => s"File '$name' has the ETag $c."))
     }
   }
 

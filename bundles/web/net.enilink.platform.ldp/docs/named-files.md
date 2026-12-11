@@ -56,7 +56,7 @@ resources of LDP containers do:
 
 ```turtle
 <{M}#files/restart.txt> a ldp:NonRDFSource ;
-    dcterms:title "restart.txt" ;
+    dcterms:title "restart.txt" ; dcterms:format "text/plain" ;
     dcterms:identifier <blobs:sha256-…> ;      # the current content
     dcterms:created "…"^^xsd:dateTime ;
     dcterms:modified "…"^^xsd:dateTime ;
@@ -88,8 +88,15 @@ in the fragment.
 - **Works with the generic LDP view:** `GenericLdpService` takes resource IRIs as query parameters
   and supports fragments, e.g. `/ldp/?model=M&resource=…%23files%2Frestart.txt`.
 
-**Format:** the content type stays on the attachment record, as for key URLs. `dcterms:title`
-of the named resource is the name and is used for `Content-Disposition`.
+**Format and title:** the named resource has its own `dcterms:format` and `dcterms:title` (the
+name), which are used for `Content-Type` and `Content-Disposition`. The attachment record keeps the
+metadata it was first attached with, since identical content may be shared by several names and
+key URLs.
+
+**WriteRestricted models:** users may only change resources they have an ACL for. A new named
+file is therefore written as the system user, with `<file> acl:owner <user>`, so that its creator
+can replace and delete it later on. Records of content that nothing refers to anymore are removed
+as the system user, too, since they may belong to others.
 
 **Security:** anyone who can write M may change the named resource by other means, e.g. point
 `dcterms:identifier` at another key with SPARQL. This is safe, because a named file is only
@@ -123,13 +130,13 @@ Like key URLs, with these differences:
 ### PUT
 
 - **Body:** a raw body, as for key URLs. Multipart and form bodies get `415`. `Content-Type`
-  becomes the format of the attachment.
+  becomes the format of the named file, and of the attachment if the content is new to M.
 - **Integrity check:** an optional `Content-Digest: sha-256=:…:` header lets the server verify the
   body (`422` on mismatch), as for POST today.
 - **`Slug`:** ignored, since the name comes from the URL.
 - **Lost updates:** `If-Match: "sha256-…"` replaces the content only if the name still points to
-  that key (`412` otherwise). `If-None-Match: *` creates the name only if it doesn't exist yet
-  (`412` otherwise). Without these headers, the last PUT wins.
+  that key (`412` otherwise). `If-None-Match: *` creates the name only if it doesn't exist yet,
+  even if its content isn't attached (`412` otherwise). Without these headers, the last PUT wins.
 - **Previous content:** it is detached if nothing else in M refers to it, in the same transaction
   that points the name at the new content.
 - **Response:** `Location` (only for `201`), `ETag` and `Content-Location` of the new content.

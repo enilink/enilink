@@ -420,4 +420,70 @@ class SecureFilesLdpServiceTest {
     assertEquals(204, code(request(bob, "DELETE", fileUrl)))
     assertEquals(404, code(request(alice, "GET", fileUrl)))
   }
+
+  @Test
+  def crossSiteChangesOfNamedFilesNeedABearerToken(): Unit = {
+    val evil = Map("Host" -> List("foo.com"), "Origin" -> List("http://evil.example"))
+    val fileUrl = baseUrl + "/cross-site.txt"
+    assertEquals(403, code(request(bob, "PUT", fileUrl, "cross-site", extraHeaders = evil)))
+    assertEquals(201, code(request(bob, "PUT", fileUrl, "cross-site",
+      extraHeaders = evil + ("Authorization" -> List("Bearer token")))))
+    assertEquals(403, code(request(bob, "DELETE", fileUrl, extraHeaders = evil)))
+    assertEquals(200, code(request(bob, "HEAD", fileUrl)))
+    assertEquals(204, code(request(bob, "DELETE", fileUrl,
+      extraHeaders = Map("Host" -> List("foo.com"), "Origin" -> List("http://foo.com")))))
+  }
+
+  @Test
+  def restrictedWritersOwnTheNamedFilesTheyCreate(): Unit = {
+    val fileUrl = baseUrl + "/by%20dave.txt"
+    assertEquals(201, code(request(dave, "PUT", fileUrl, "dave v1")))
+    val resource = NamedFiles.iri(modelUri, "by dave.txt")
+    assertTrue(statementsAbout(resource).exists(s => s.getPredicate == WEBACL.PROPERTY_OWNER && s.getObject == dave))
+    val download = request(alice, "GET", fileUrl)
+    assertEquals(200, code(download))
+    drain(download)
+
+    // as the owner, dave may replace and delete the named file
+    assertEquals(200, code(request(dave, "PUT", fileUrl, "dave v2")))
+    assertEquals(404, code(request(alice, "GET", baseUrl + "/" + keyOf("dave v1"))))
+    assertEquals(204, code(request(dave, "DELETE", fileUrl)))
+    assertEquals(404, code(request(alice, "GET", fileUrl)))
+    assertEquals(Nil, statementsAbout(resource))
+    assertEquals(Nil, statementsAbout(URIs.createURI("blobs:" + keyOf("dave v2"))))
+  }
+
+  @Test
+  def restrictedWritersCannotChangeNamedFilesOfOthers(): Unit = {
+    val fileUrl = baseUrl + "/by%20bob.txt"
+    assertEquals(201, code(request(bob, "PUT", fileUrl, "named by bob")))
+    assertEquals(403, code(request(dave, "PUT", fileUrl, "replaced by dave")))
+    assertEquals(403, code(request(dave, "DELETE", fileUrl)))
+    val download = request(alice, "GET", fileUrl)
+    assertEquals(200, code(download))
+    drain(download)
+  }
+
+  @Test
+  def restrictedWritersDetachContentThatOthersAttached(): Unit = {
+    // dave's named files share content whose records bob wrote
+    for ((suffix, change) <- List("put" -> true, "delete" -> false)) {
+      val shared = s"shared with bob for $suffix"
+      val bobsUrl = baseUrl + s"/bob-$suffix.txt"
+      val davesUrl = baseUrl + s"/dave-$suffix.txt"
+      assertEquals(201, code(request(bob, "PUT", bobsUrl, shared)))
+      assertEquals(201, code(request(dave, "PUT", davesUrl, shared)))
+      assertFalse(statementsAbout(URIs.createURI("blobs:" + keyOf(shared))).exists(_.getPredicate == WEBACL.PROPERTY_OWNER))
+      assertEquals(204, code(request(bob, "DELETE", bobsUrl)))
+      // still referred to by dave's named file
+      val stillAttached = request(alice, "GET", baseUrl + "/" + keyOf(shared))
+      assertEquals(200, code(stillAttached))
+      drain(stillAttached)
+
+      if (change) assertEquals(200, code(request(dave, "PUT", davesUrl, s"dave only for $suffix")))
+      else assertEquals(204, code(request(dave, "DELETE", davesUrl)))
+      assertEquals(404, code(request(alice, "GET", baseUrl + "/" + keyOf(shared))))
+      assertEquals(Nil, statementsAbout(URIs.createURI("blobs:" + keyOf(shared))))
+    }
+  }
 }
