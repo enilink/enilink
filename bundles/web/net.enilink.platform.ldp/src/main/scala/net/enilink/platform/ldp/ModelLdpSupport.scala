@@ -2,7 +2,7 @@ package net.enilink.platform.ldp
 
 import net.enilink.komma.core.{IReference, IStatement, IValue, Statement}
 import net.enilink.komma.model.IModel
-import net.enilink.platform.core.security.ISecureModelSet
+import net.enilink.platform.core.security.{ISecureModelSet, SecurityUtil}
 import net.enilink.platform.lift.util.Globals
 import net.liftweb.http.Req
 
@@ -16,17 +16,23 @@ import scala.jdk.CollectionConverters.*
 trait ModelLdpSupport {
   self: LDPHelper =>
 
-  /** Same check as [[net.enilink.platform.lift.util.NotAllowedModel]]. */
+  /** Same check as [[net.enilink.platform.lift.util.NotAllowedModel]], for the user and their groups. */
   protected def canRead(m: IModel): Boolean = m.getModelSet match {
-    case sms: ISecureModelSet => sms.isReadableBy(m.getURI, Globals.contextUser.vend)
+    case sms: ISecureModelSet => SecurityUtil.isReadableBy(sms, m.getURI, contextAgents)
     case _ => true
   }
 
-  /** Tests if the current user may change the model in any way (write mode is not `null`). */
+  /**
+   * Tests if the current user, directly or through one of their groups, may change the model in any way
+   * (write mode is not `null`).
+   */
   protected def canWrite(m: IModel): Boolean = m.getModelSet match {
-    case sms: ISecureModelSet => sms.writeModeFor(m.getURI, Globals.contextUser.vend) != null
+    case sms: ISecureModelSet => SecurityUtil.writeModeFor(sms, m.getURI, contextAgents) != null
     case _ => true
   }
+
+  /** The current user and their groups. */
+  private def contextAgents = SecurityUtil.getAgents(Globals.contextUser.vend.getURI)
 
   /** Concise bounded description: asserted triples of the resource and, recursively, of its blank nodes. */
   protected def describe(model: IModel, resource: IReference): List[IStatement] = {

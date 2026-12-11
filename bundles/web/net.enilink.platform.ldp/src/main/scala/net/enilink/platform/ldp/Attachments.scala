@@ -5,7 +5,6 @@ import net.enilink.komma.model.{IModel, IModelSet}
 import net.enilink.platform.core.security.{ISecureModelSet, SecurityUtil}
 import net.enilink.platform.core.blobs.FileStore
 import net.enilink.platform.lift.util.Globals
-import net.enilink.vocab.acl.WEBACL
 import net.enilink.vocab.acl.{ENILINKACL, WEBACL}
 import net.enilink.vocab.rdf.RDF
 import net.enilink.vocab.xmlschema.XMLSCHEMA
@@ -58,6 +57,9 @@ object Attachments {
   private val recordProperties = replacedProperties ++
     List(DCTERMS.DCTERMS_PROPERTY_CREATED, DCTERMS_CREATOR, AttachmentProof.PROPERTY, PROPERTY_ATTACHED_TO)
 
+  /** The properties of an invalid record, which a user may replace with a new record as the system user. */
+  private val invalidRecordProperties: Set[IReference] = (RDF.PROPERTY_TYPE :: recordProperties).toSet
+
   /** The URI of the blob with the given key, if the key is valid. */
   def blobUri(key: String): Box[URI] =
     if (FileStore.isValidKey(key)) tryo(URIs.createURI("blobs:" + key))
@@ -106,16 +108,17 @@ object Attachments {
         .find(isAttached(_, blob))
     }
 
-  /** Same check as `NotAllowedModel` of the lift module. */
+  /** Same check as `NotAllowedModel` of the lift module, for the user and their groups. */
   private def isReadable(modelSet: IModelSet, uri: URI): Boolean = modelSet match {
-    case sms: ISecureModelSet => sms.isReadableBy(uri, Globals.contextUser.vend)
+    case sms: ISecureModelSet => SecurityUtil.isReadableBy(sms, uri, SecurityUtil.getAgents(Globals.contextUser.vend.getURI))
     case _ => true
   }
 
   /**
    * Records an attachment in the model, with a proof that it was made after the content was uploaded. A record
    * without a valid proof is replaced. The changes are made as the current user and are therefore subject to the
-   * model's ACLs. Callers should run this in a transaction.
+   * model's ACLs, except for new records in WriteRestricted mode (see above). Callers should run this in a
+   * transaction. A missing file name is replaced with the key.
    *
    * @param directly `true` if the file is attached to the model itself, which is recorded with a `files:attachedTo`
    *                 link to the model, `false` if it is only the content of a resource that refers to it
@@ -125,14 +128,22 @@ object Attachments {
              directly: Boolean): Boolean = {
     val blob = blobUri(key).openOrThrowException("keys returned by the file store are valid")
     val manager = model.getManager
+    // everything is decided before changing anything, since in restricted write modes changes are only applied
+    // on commit and the manager would still return removed statements
     val existing = isAttached(model, blob)
-    if (existing) manager.remove(replacedProperties.map(p => new StatementPattern(blob, p, null)).asJava)
-    else if (manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE))
-      manager.remove((new StatementPattern(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE) ::
-        recordProperties.map(p => new StatementPattern(blob, p, null))).asJava)
+    val invalidRecord = !existing && manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE)
+    // a new record is written as the system user if nothing but an invalid record is known about the blob, so that
+    // records of others, like their ACLs or ownership, are still only changed with the user's own rights
+    val asSystem = !existing && isWriteRestricted(model) &&
+      manager.matchAsserted(blob, null, null).toList.asScala.forall(s => invalidRecordProperties.contains(s.getPredicate))
+    val removed =
+      if (existing) replacedProperties.map(p => new StatementPattern(blob, p, null))
+      else if (invalidRecord) new StatementPattern(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE) ::
+        recordProperties.map(p => new StatementPattern(blob, p, null))
+      else Nil
     val stmts = List(
       new Statement(blob, DCTERMS.DCTERMS_PROPERTY_FORMAT, new Literal(contentType)),
-      new Statement(blob, DCTERMS.DCTERMS_PROPERTY_TITLE, new Literal(fileName)),
+      new Statement(blob, DCTERMS.DCTERMS_PROPERTY_TITLE, new Literal(Option(fileName).getOrElse(key))),
       new Statement(blob, DCTERMS_EXTENT, new Literal(size.toString, XMLSCHEMA.TYPE_LONG))) ++
       (if (existing) Nil else List(
         new Statement(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
@@ -143,10 +154,16 @@ object Attachments {
           .map(user => new Statement(blob, DCTERMS_CREATOR, user)).toList) ++
       (if (directly && !(existing && manager.hasMatchAsserted(blob, PROPERTY_ATTACHED_TO, model.getURI)))
         List(new Statement(blob, PROPERTY_ATTACHED_TO, model.getURI)) else Nil)
-    if (!existing && isWriteRestricted(model) && !manager.hasMatchAsserted(blob, null, null)) {
+    if (asSystem) {
       val owner = new Statement(blob, WEBACL.PROPERTY_OWNER, SecurityUtil.getUser)
-      Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () => manager.add((owner :: stmts).asJava))
-    } else manager.add(stmts.asJava)
+      Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () => {
+        if (removed.nonEmpty) manager.remove(removed.asJava)
+        manager.add((owner :: stmts).asJava)
+      })
+    } else {
+      if (removed.nonEmpty) manager.remove(removed.asJava)
+      manager.add(stmts.asJava)
+    }
     !existing
   }
 
@@ -165,7 +182,7 @@ object Attachments {
   def detach(model: IModel, key: String): Unit = {
     val blob = blobUri(key).openOrThrowException("only attached keys are detached")
     // decided before removing anything, since in restricted write modes changes are only applied on commit
-    if (isReferenced(model, blob))
+    if (isReferenced(model, blob, _ => false))
       model.getManager.remove(List(new StatementPattern(blob, PROPERTY_ATTACHED_TO, model.getURI)).asJava)
     else model.getManager.remove(List(new StatementPattern(blob, null, null)).asJava)
   }
@@ -176,20 +193,26 @@ object Attachments {
       .map(_.getObject).collect { case r: IReference if keyOf(r).isDefined => r }.distinct
 
   /**
-   * Removes the attachment records of those blobs that are neither attached to the model itself nor referred to by
-   * any statement of the model anymore, except ACLs for them. The files can't be accessed through this model
-   * afterwards. Callers should run this in a transaction.
+   * Removes the attachment records of those blobs that will neither be attached to the model itself nor be referred
+   * to by any statement of the model, except ACLs for them, once the statements matched by `removed` are gone. The
+   * files can't be accessed through this model afterwards.
+   *
+   * Call this before making the changes that `removed` describes, in the same transaction: in restricted write modes
+   * changes are only applied on commit, so the removed statements would otherwise still count as references.
+   *
+   * @param removed tests if a statement of the model is removed in this transaction
    */
-  def detachUnreferenced(model: IModel, blobs: Iterable[IReference]): Unit = {
+  def detachUnreferenced(model: IModel, blobs: Iterable[IReference], removed: IStatement => Boolean): Unit = {
     val manager = model.getManager
-    for (blob <- blobs
-         if keyOf(blob).isDefined && manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE)
-         && !manager.hasMatchAsserted(blob, PROPERTY_ATTACHED_TO, model.getURI) && !isReferenced(model, blob)) {
-      manager.remove(List(new StatementPattern(blob, null, null)).asJava)
+    val unreferenced = blobs.toList.distinct.filter { blob =>
+      keyOf(blob).isDefined && manager.hasMatchAsserted(blob, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE) &&
+        !manager.hasMatchAsserted(blob, PROPERTY_ATTACHED_TO, model.getURI) && !isReferenced(model, blob, removed)
     }
+    for (blob <- unreferenced) manager.remove(List(new StatementPattern(blob, null, null)).asJava)
   }
 
-  /** Tests if a statement of the model refers to the blob, apart from ACLs for it. */
-  private def isReferenced(model: IModel, blob: IReference): Boolean =
-    model.getManager.matchAsserted(null, null, blob).toList.asScala.exists(_.getPredicate != WEBACL.PROPERTY_ACCESSTO)
+  /** Tests if a statement of the model that is not removed refers to the blob, apart from ACLs for it. */
+  private def isReferenced(model: IModel, blob: IReference, removed: IStatement => Boolean): Boolean =
+    model.getManager.matchAsserted(null, null, blob).toList.asScala
+      .exists(s => s.getPredicate != WEBACL.PROPERTY_ACCESSTO && !removed(s))
 }

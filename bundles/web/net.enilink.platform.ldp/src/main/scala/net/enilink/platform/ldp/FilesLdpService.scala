@@ -65,7 +65,9 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
     val t = req.requestType
     if (t.options_?) options(CONTAINER_ALLOW, acceptPost = true)
     else if (t.head_? || t.get_?) withModel(req, write = false)(listing(req, _))
-    else if (t.post_?) FileService.requireUploadPermission(withModel(req, write = true)(post(req, _)))
+    else if (t.post_?) FileService.requireSameOrigin(req) {
+      FileService.requireUploadPermission(withModel(req, write = true)(post(req, _)))
+    }
     else methodNotAllowed(CONTAINER_ALLOW)
   }
 
@@ -88,12 +90,12 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
   }
 
   /**
-   * Stores the raw body or all multipart parts and attaches them to the model.
+   * Stores the raw body or all multipart parts and attaches them to the model, all or none of them.
    * Responds with `201 Created` if at least one file was newly attached, else with `200 OK`.
    */
   protected def post(req: Req, model: IModel): LiftResponse = {
     val uploads = FileService.storeUploads(req)
-    val attached = uploads.map(u => attach(model, u))
+    val attached = attach(model, uploads)
     val urls = uploads.map(u => fileUrl(req, u.key, model.getURI).toString)
     val location = urls match {
       case single :: Nil => List("Location" -> single)
@@ -118,8 +120,10 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
         case None => FileService.notFound(key)
       }
     }
-    else if (t.put_?) FileService.requireUploadPermission(withModel(req, write = true)(put(key, req, _)))
-    else if (t.delete_?) withModel(req, write = true)(delete(key, _))
+    else if (t.put_?) FileService.requireSameOrigin(req) {
+      FileService.requireUploadPermission(withModel(req, write = true)(put(key, req, _)))
+    }
+    else if (t.delete_?) FileService.requireSameOrigin(req)(withModel(req, write = true)(delete(key, _)))
     else methodNotAllowed(FILE_ALLOW)
   }
 
@@ -173,10 +177,22 @@ object FilesLdpService extends LDPHelper with ModelLdpSupport with Loggable {
    *
    * @return `true` if the file was newly attached, `false` if only its metadata was updated
    */
-  protected def attach(model: IModel, upload: Upload): Boolean =
-    inTransaction(model, s"You may not attach files to model ${model.getURI}.") {
-      Attachments.attach(model, upload.key, upload.contentType, upload.fileName, upload.size, directly = true)
+  protected def attach(model: IModel, upload: Upload): Boolean = attach(model, List(upload)).head
+
+  /**
+   * Records the attachments of several uploads in one transaction, so that either all or none of them are attached.
+   * Identical content is attached once, with the metadata of its first upload.
+   *
+   * @return for each upload, `true` if its file was newly attached
+   */
+  protected def attach(model: IModel, uploads: List[Upload]): List[Boolean] = {
+    val created = inTransaction(model, s"You may not attach files to model ${model.getURI}.") {
+      uploads.distinctBy(_.key).map { u =>
+        u.key -> Attachments.attach(model, u.key, u.contentType, u.fileName, u.size, directly = true)
+      }.toMap
     }
+    uploads.map(u => created(u.key))
+  }
 
   /** Removes the attachment from the model, see [[Attachments.detach]]. */
   protected def detach(model: IModel, key: String): Unit =

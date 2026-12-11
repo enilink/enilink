@@ -240,6 +240,29 @@ object FileService extends CorsHelper with Loggable {
     if (!anonymousUploadsAllowed && ModelAccess.isAnonymous) unauthorized("You need to be logged in to upload files.")
     else f
 
+  /**
+   * Rejects changes that a browser may have sent from another site along with the user's session cookie or cached
+   * Basic credentials (cross-site request forgery): forms can post files to any site without a CORS preflight. A
+   * request is accepted if it carries a bearer token, which other sites can't make a browser send, or if its
+   * `Origin` (or else `Referer`) header names this host. Requests without both headers don't come from browsers,
+   * which send `Origin` with every cross-site POST.
+   */
+  def requireSameOrigin(req: Req)(f: => LiftResponse): LiftResponse =
+    if (isCrossSite(req)) problem(403, "Forbidden", "Requests from other sites must authenticate with a bearer token.")
+    else f
+
+  private[platform] def isCrossSite(req: Req): Boolean =
+    !req.header("Authorization").exists(_.regionMatches(true, 0, "Bearer ", 0, 7)) && {
+      req.header("Origin").toOption.orElse(req.header("Referer").toOption).exists { source =>
+        // an opaque origin ("null") has no authority and is never accepted
+        val authority = scala.util.Try(new java.net.URI(source.trim)).toOption
+          .flatMap(u => Option(u.getRawAuthority)).map(_.toLowerCase)
+        val hosts = (req.header("X-Forwarded-Host").toList.flatMap(_.split(",")) ++ req.header("Host").toList)
+          .map(_.trim.toLowerCase)
+        !authority.exists(hosts.contains)
+      }
+    }
+
   /** A `401 Unauthorized` problem response with an authentication challenge. */
   def unauthorized(detail: String): LiftResponse = problem(401, "Authentication required", detail) match {
     case r: InMemoryResponse => r.copy(headers = ModelAccess.AuthenticateChallenge :: r.headers)
