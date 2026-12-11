@@ -293,10 +293,10 @@ class LDPHelper extends RestHelper {
             // the binary content of non-RDF resources is not deleted from the file store:
             // identical content is stored only once and may be referenced by other resources
             transactional(m) {
-              val content = Attachments.contentOf(m, requestedUri)
+              // content that nothing else in the model refers to can't be accessed through the model anymore,
+              // which is decided before the resource is removed
+              Attachments.detachUnreferenced(m, Attachments.contentOf(m, requestedUri), _.getSubject == requestedUri)
               manager.removeRecursive(requestedUri, true)
-              // content that nothing else in the model refers to can't be accessed through the model anymore
-              Attachments.detachUnreferenced(m, content)
             }
             if (res.getURI == requestedUri) new ModelsRest().deleteModel(null, requestedUri)
             val parent = parentUri(requestedUri)
@@ -373,20 +373,13 @@ class LDPHelper extends RestHelper {
         val mimeType = req.contentType.openOr("application/octet-stream")
         val fileName = requestedFileName
         val fsKey = fs.store(binaryBody)
-        val resourceModel = if (conf.isSeparateModel) {
-          val m = model.getModelSet.createModel(resourceUri)
-          m.setLoaded(true)
-          m
-        } else {
-          model
-        }
-        val resourceManager = resourceModel.getManager
-        transactional(resourceModel) {
+
+        def addResource(resourceModel: IModel): Unit = {
           // the content may only be served through models that it is attached to
           Attachments.attach(resourceModel, fsKey, mimeType, fileName, binaryBody.length, directly = false)
           //add server-managed properties
           //FIXME use mapping
-          resourceManager.add(List(
+          resourceModel.getManager.add(List(
             new Statement(resourceUri, RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE),
             new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_CREATED, new Literal(Instant.now.toString, XMLSCHEMA.TYPE_DATETIME)),
             new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, URIs.createURI(s"""blobs:$fsKey""")),
@@ -395,9 +388,36 @@ class LDPHelper extends RestHelper {
             new Statement(resourceUri, DCTERMS.DCTERMS_PROPERTY_FORMAT, mimeType)
           ).asJava)
         }
+
         // like RDF resources, the new resource is contained in the container it was posted to
-        transactional(model) {
-          model.getManager.add(new Statement(container, LDP.PROPERTY_CONTAINS, resourceUri))
+        val containment = new Statement(container, LDP.PROPERTY_CONTAINS, resourceUri)
+        if (!conf.isSeparateModel) {
+          // one transaction, so that nothing is left behind if any change is denied
+          transactional(model) {
+            addResource(model)
+            model.getManager.add(containment)
+          }
+        } else {
+          // the containment is added first, so that the model is only created if the container may be changed
+          transactional(model)(model.getManager.add(containment))
+          val modelSet = model.getModelSet
+          val resourceModel = modelSet.createModel(resourceUri)
+          try {
+            resourceModel.setLoaded(true)
+            transactional(resourceModel)(addResource(resourceModel))
+          } catch {
+            case e: Throwable =>
+              // undo the previous steps, the model is still empty
+              try {
+                resourceModel.unload()
+                modelSet.getModels.remove(resourceModel)
+                modelSet.getMetaDataManager.remove(resourceModel)
+                transactional(model)(model.getManager.remove(containment))
+              } catch {
+                case undo: Throwable => e.addSuppressed(undo)
+              }
+              throw e
+          }
         }
         true
       }.openOr(false)
@@ -609,20 +629,23 @@ class LDPHelper extends RestHelper {
               Full(new OperationResponse(OperationResponse.PRECONDITION_FAILED, "RDF Resource can not be replaced with binary object"))
             }
             else {
-              val fileName = res.fileName()
+              // resources that weren't created through LDP may have no title
+              val fileName = Option(res.fileName()).getOrElse(uriSegment(resourceUri.localPart()))
               Globals.fileStore.make.map { fs => {
                 // the previous content stays in the file store since it may be referenced by other resources
                 val fk = fs.store(bin)
+                val blob = URIs.createURI(s"""blobs:$fk""")
                 val format = req.contentType.openOr("application/octet-stream")
                 transactional(m) {
-                  val previous = Attachments.contentOf(m, resourceUri)
+                  // like after DELETE, previous content that nothing else refers to isn't accessible anymore, which
+                  // is decided before the content of the resource is replaced
+                  Attachments.detachUnreferenced(m, Attachments.contentOf(m, resourceUri).filter(_ != blob),
+                    s => s.getSubject == resourceUri && s.getPredicate == DCTERMS.DCTERMS_PROPERTY_IDENTIFIER)
                   // the content may only be served through models that it is attached to
                   Attachments.attach(m, fk, format, fileName, bin.length, directly = false)
                   res.fileName(fileName)
-                  res.identifier(URIs.createURI(s"""blobs:$fk"""))
+                  res.identifier(blob)
                   res.format(format)
-                  // like after DELETE, previous content that nothing else refers to isn't accessible anymore
-                  Attachments.detachUnreferenced(m, previous)
                 }
                 new OperationResponse()
               }

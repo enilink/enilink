@@ -156,7 +156,7 @@ class LiftModule extends Logger {
     // dispatch function for checking access to context model,
     // CORS preflight requests carry no credentials and are left to the services
     LiftRules.dispatch.append {
-      case req@NotAllowedModel(m) if !req.options_? => () => Full(ModelAccess.response(ModelAccess.denial(req), m.getURI))
+      case req@NotAllowedModel(m) if !isCorsPreflight(req) => () => Full(ModelAccess.response(ModelAccess.denial(req), m.getURI))
     }
 
     if (Props.productionMode) {
@@ -283,4 +283,11 @@ class LiftModule extends Logger {
       }
     })
   }
+
+  /**
+   * Tests if the request is a CORS preflight: an OPTIONS request with an `Access-Control-Request-Method` header.
+   * Other OPTIONS requests may carry credentials and are subject to the usual access checks.
+   */
+  private def isCorsPreflight(req: Req): Boolean =
+    req.requestType.options_? && req.header("Access-Control-Request-Method").isDefined
 }

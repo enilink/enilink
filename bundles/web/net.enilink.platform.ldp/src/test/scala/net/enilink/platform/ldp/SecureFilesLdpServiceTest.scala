@@ -23,6 +23,7 @@ import java.nio.file.{Files, Path}
 import java.util.Comparator
 import javax.security.auth.Subject
 import scala.compiletime.uninitialized
+import scala.jdk.CollectionConverters.*
 
 object SecureFilesLdpServiceTest {
   var modelSet: IModelSet = uninitialized
@@ -33,6 +34,8 @@ object SecureFilesLdpServiceTest {
   val bob: URI = SecurityUtil.usernameToUri("bob") // read and write
   val carl: URI = SecurityUtil.usernameToUri("carl") // no access
   val dave: URI = SecurityUtil.usernameToUri("dave") // read and write restricted to resources with own ACLs
+  val erin: URI = SecurityUtil.usernameToUri("erin") // read and write as member of the editors group
+  val editors: URI = URIs.createURI("enilink:group:editors")
 
   @BeforeAll
   def setup(): Unit = {
@@ -63,6 +66,8 @@ object SecureFilesLdpServiceTest {
       createAcl(em, bob, modelUri, WEBACL.MODE_WRITE)
       createAcl(em, dave, modelUri, WEBACL.MODE_READ)
       createAcl(em, dave, modelUri, ENILINKACL.MODE_WRITERESTRICTED)
+      createAcl(em, editors, modelUri, WEBACL.MODE_READ)
+      createAcl(em, editors, modelUri, WEBACL.MODE_WRITE)
     } finally {
       uow.end()
     }
@@ -93,12 +98,13 @@ class SecureFilesLdpServiceTest {
 
   /** Runs a request as the given user, like the lift module does for authenticated requests. */
   def request(user: URI, httpMethod: String, url: String, data: String = null, model: URI = modelUri,
-              accept: String = null): Box[BasicResponse] = {
+              accept: String = null, groups: List[URI] = Nil,
+              extraHeaders: Map[String, List[String]] = Map.empty): Box[BasicResponse] = {
     val params = List("model" -> model.toString)
     val httpRequest = new MockHttpServletRequest(url) {
       method = httpMethod
       parameters = params
-      headers = Map("Slug" -> List("file.txt")) ++ Option(accept).map("Accept" -> List(_))
+      headers = Map("Slug" -> List("file.txt")) ++ Option(accept).map("Accept" -> List(_)) ++ extraHeaders
       if (data != null) {
         body = data.getBytes(StandardCharsets.UTF_8)
         contentType = "text/plain"
@@ -110,7 +116,7 @@ class SecureFilesLdpServiceTest {
     val uow = modelSet.getUnitOfWork
     uow.begin()
     try {
-      Subject.callAs(SecurityUtil.subjectForUser(user), () =>
+      Subject.callAs(SecurityUtil.subjectForUser(user, groups.asJava), () =>
         CurrentReq.doWith(req) {
           Globals.contextUser.doWith(user) {
             FilesLdpService(req)().map(_.toResponse)
@@ -299,5 +305,100 @@ class SecureFilesLdpServiceTest {
     drain(download)
     assertEquals(204, code(request(dave, "DELETE", fileUrl)))
     assertEquals(404, code(request(alice, "GET", fileUrl)))
+  }
+
+  @Test
+  def groupMembersCanAttachAndDownload(): Unit = {
+    val upload = request(erin, "POST", baseUrl, "attached by a group member", groups = List(editors))
+    assertEquals(201, code(upload))
+    val download = request(erin, "GET", location(upload).takeWhile(_ != '?'), groups = List(editors))
+    assertEquals(200, code(download))
+    drain(download)
+    // without the group, erin has no access at all
+    assertEquals(404, code(request(erin, "POST", baseUrl, "attached without the group")))
+  }
+
+  @Test
+  def crossSiteChangesNeedABearerToken(): Unit = {
+    val host = Map("Host" -> List("foo.com"))
+    def from(origin: String) = host + ("Origin" -> List(origin))
+    assertEquals(403, code(request(bob, "POST", baseUrl, "cross-site", extraHeaders = from("http://evil.example"))))
+    assertEquals(403, code(request(bob, "POST", baseUrl, "cross-site", extraHeaders = from("null"))))
+    assertEquals(403, code(request(bob, "POST", baseUrl, "cross-site",
+      extraHeaders = host + ("Referer" -> List("http://evil.example/form.html")))))
+    // Basic credentials are sent along by browsers, too
+    assertEquals(403, code(request(bob, "POST", baseUrl, "cross-site",
+      extraHeaders = from("http://evil.example") + ("Authorization" -> List("Basic Ym9iOnNlY3JldA==")))))
+    val data = "cross-site with bearer token"
+    assertEquals(403, code(request(bob, "DELETE", baseUrl + "/" + keyOf(data), extraHeaders = from("http://evil.example"))))
+
+    assertEquals(201, code(request(bob, "POST", baseUrl, "same site", extraHeaders = from("http://foo.com"))))
+    assertEquals(201, code(request(bob, "PUT", baseUrl + "/" + keyOf(data), data,
+      extraHeaders = from("http://evil.example") + ("Authorization" -> List("Bearer token")))))
+  }
+
+  @Test
+  def restrictedWritersReplaceInvalidRecords(): Unit = {
+    val data = "record forged by bob"
+    val key = keyOf(data)
+    Globals.fileStore.vend.store(data.getBytes(StandardCharsets.UTF_8))
+    val uow = modelSet.getUnitOfWork
+    uow.begin()
+    try {
+      Subject.callAs(SecurityUtil.subjectForUser(bob), () =>
+        modelSet.getModel(modelUri, false).getManager.add(
+          new Statement(URIs.createURI("blobs:" + key), RDF.PROPERTY_TYPE, LDP.TYPE_NONRDFSOURCE)))
+    } finally {
+      uow.end()
+    }
+    assertEquals(201, code(request(dave, "PUT", baseUrl + "/" + key, data)))
+    assertTrue(statementsAbout(URIs.createURI("blobs:" + key))
+      .exists(s => s.getPredicate == WEBACL.PROPERTY_OWNER && s.getObject == dave))
+  }
+
+  /** Runs `f` as the user in a transaction of the model. */
+  def changeAs[A](user: URI)(f: IModel => A): A = {
+    val uow = modelSet.getUnitOfWork
+    uow.begin()
+    try {
+      Subject.callAs(SecurityUtil.subjectForUser(user), () => Globals.contextUser.doWith(user) {
+        val model = modelSet.getModel(modelUri, false)
+        val tx = model.getManager.getTransaction
+        tx.begin()
+        try {
+          val result = f(model)
+          tx.commit()
+          result
+        } finally if (tx.isActive) tx.rollback()
+      })
+    } finally {
+      uow.end()
+    }
+  }
+
+  @Test
+  def contentOfRemovedResourcesIsDetachedInRestrictedMode(): Unit = {
+    val key = Globals.fileStore.vend.store("content of a resource of dave".getBytes(StandardCharsets.UTF_8))
+    val blob = URIs.createURI("blobs:" + key)
+    val resource = modelUri.appendLocalPart("resource-of-dave")
+    // removing the resource also removes its ACLs, which needs control access
+    changeAs(SecurityUtil.SYSTEM_USER) { m =>
+      createAcl(m.getManager, dave, resource, WEBACL.MODE_WRITE)
+      createAcl(m.getManager, dave, resource, WEBACL.MODE_CONTROL)
+    }
+    changeAs(dave) { m =>
+      // without a file name, the key is used
+      Attachments.attach(m, key, "text/plain", null, 29, directly = false)
+      m.getManager.add(new Statement(resource, DCTERMS.DCTERMS_PROPERTY_IDENTIFIER, blob))
+    }
+    assertTrue(statementsAbout(blob).exists(s => s.getPredicate == DCTERMS.DCTERMS_PROPERTY_TITLE &&
+      s.getObject.asInstanceOf[ILiteral].getLabel == key))
+
+    // changes of dave are only applied on commit
+    changeAs(dave) { m =>
+      Attachments.detachUnreferenced(m, Attachments.contentOf(m, resource), _.getSubject == resource)
+      m.getManager.removeRecursive(resource, true)
+    }
+    assertEquals(Nil, statementsAbout(blob))
   }
 }
