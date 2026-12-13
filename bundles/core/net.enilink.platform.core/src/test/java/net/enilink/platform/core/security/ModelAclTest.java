@@ -21,6 +21,7 @@ import net.enilink.komma.core.BlankNode;
 import net.enilink.komma.core.IEntityManager;
 import net.enilink.komma.core.IGraph;
 import net.enilink.komma.core.IReference;
+import net.enilink.komma.core.ITransaction;
 import net.enilink.komma.core.KommaModule;
 import net.enilink.komma.core.LinkedHashGraph;
 import net.enilink.komma.core.Literal;
@@ -213,6 +214,28 @@ public class ModelAclTest {
 		// the change has been rolled back
 		assertEquals(WEBACL.MODE_CONTROL, secure().writeModeFor(model1.getURI(), bob));
 		assertTrue(secure().isReadableBy(model1.getURI(), carl));
+	}
+
+	@Test
+	public void rejectedChangesAreRevertedWithinTransactionsOfTheCaller() {
+		ITransaction tx = modelSet.getMetaDataManager().getTransaction();
+		tx.begin();
+		try {
+			expect(ModelAclException.Reason.CONFLICT,
+					() -> acl(model1).replace(grant(model1.getURI(), bob, WEBACL.MODE_READ), List.of(bob)));
+			tx.commit();
+		} finally {
+			if (tx.isActive()) {
+				tx.rollback();
+			}
+		}
+		// the rejected change has not been committed
+		assertEquals(WEBACL.MODE_CONTROL, secure().writeModeFor(model1.getURI(), bob));
+		assertTrue(secure().isReadableBy(model1.getURI(), carl));
+		assertTrue(secure().isReadableBy(model2.getURI(), carl));
+		IGraph graph = acl(model1).read();
+		assertEquals(1, graph.filter(null, WEBACL.PROPERTY_AGENT, bob).size());
+		assertEquals(1, graph.filter(null, WEBACL.PROPERTY_MODE, WEBACL.MODE_READ).size());
 	}
 
 	@Test

@@ -15,7 +15,8 @@ import net.liftweb.http.{ContentType, InMemoryResponse, LiftResponse, MethodNotA
 import net.liftweb.util.Helpers.urlEncode
 import org.eclipse.core.runtime.content.{IContentDescription, IContentType}
 import org.eclipse.core.runtime.{Platform, QualifiedName}
-import org.eclipse.rdf4j.rio.{RDFFormat, RDFParseException, Rio}
+import org.eclipse.rdf4j.rio.helpers.{JSONLDSettings, XMLParserSettings}
+import org.eclipse.rdf4j.rio.{ParserConfig, RDFFormat, RDFParseException, Rio}
 
 import java.io.{ByteArrayOutputStream, IOException, InputStream, OutputStream}
 import scala.jdk.CollectionConverters._
@@ -304,6 +305,22 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
     }
   }
 
+  /**
+   * Settings for parsing untrusted ACL documents that prevent the parser from loading
+   * remote or local resources like JSON-LD contexts or external XML entities.
+   */
+  protected def aclParserConfig: ParserConfig = {
+    val config = new ParserConfig
+    config.set(JSONLDSettings.SECURE_MODE, java.lang.Boolean.TRUE)
+    config.set(JSONLDSettings.WHITELIST, java.util.Collections.emptySet[String])
+    config.set(XMLParserSettings.SECURE_PROCESSING, java.lang.Boolean.TRUE)
+    config.set(XMLParserSettings.DISALLOW_DOCTYPE_DECL, java.lang.Boolean.TRUE)
+    config.set(XMLParserSettings.LOAD_EXTERNAL_DTD, java.lang.Boolean.FALSE)
+    config.set(XMLParserSettings.EXTERNAL_GENERAL_ENTITIES, java.lang.Boolean.FALSE)
+    config.set(XMLParserSettings.EXTERNAL_PARAMETER_ENTITIES, java.lang.Boolean.FALSE)
+    config
+  }
+
   def replaceAcl(r: Req, modelUri: URI): Box[LiftResponse] = withAclControl(r, modelUri) { (model, acl) =>
     val format = getRequestContentType(r).toOption
       .flatMap(ct => Rio.getParserFormatForMIMEType(String.valueOf(ct.getDefaultDescription.getProperty(mimeTypeProp))).toScala)
@@ -311,7 +328,7 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
       case (Some(format), Full(in)) =>
         try {
           // relative IRIs like <> refer to the model
-          val graph = RdfConversions.fromRdf4j(Rio.parse(in, model.getURI.toString, format))
+          val graph = RdfConversions.fromRdf4j(Rio.parse(in, model.getURI.toString, format, aclParserConfig))
           updateAcl(acl.replace(graph, currentAgents))
         } catch {
           case e: RDFParseException => BadRequestResponse(e.getMessage)
