@@ -3,7 +3,7 @@ package net.enilink.platform.lift
 import net.enilink.komma.core.{BlankNode, IUnitOfWork, URIs}
 import net.enilink.platform.core.security.SecurityUtil
 import net.enilink.platform.lift.html.Html5ParserWithRDFaPrefixes
-import net.enilink.platform.lift.util.{CurrentContext, Globals, ModelAccess, NotAllowedModel, RdfContext}
+import net.enilink.platform.lift.util.{CurrentContext, Globals, RdfContext}
 import net.enilink.platform.security.auth.{AccountHelper, EnilinkPrincipal}
 import net.liftweb.common.Box.option2Box
 import net.liftweb.common.{Box, Empty, Full, Logger}
@@ -153,11 +153,8 @@ class LiftModule extends Logger {
       case BearerAuthentication.Rejected(response) => () => Full(response)
     }
 
-    // dispatch function for checking access to context model,
-    // CORS preflight requests carry no credentials and are left to the services
-    LiftRules.dispatch.append {
-      case req@NotAllowedModel(m) if !isCorsPreflight(req) => () => Full(ModelAccess.response(ModelAccess.denial(req), m.getURI))
-    }
+    // the access check for the context model (ModelAccess.dispatch) is appended by the LiftLifecycleManager
+    // after all modules have booted, so that services can answer such requests in their own error format
 
     if (Props.productionMode) {
       LiftRules.templateCache = Full(new InMemoryCache(500))
@@ -283,11 +280,4 @@ class LiftModule extends Logger {
       }
     })
   }
-
-  /**
-   * Tests if the request is a CORS preflight: an OPTIONS request with an `Access-Control-Request-Method` header.
-   * Other OPTIONS requests may carry credentials and are subject to the usual access checks.
-   */
-  private def isCorsPreflight(req: Req): Boolean =
-    req.requestType.options_? && req.header("Access-Control-Request-Method").isDefined
 }
