@@ -69,15 +69,18 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
     rdfContentTypes.find(_._2.getFileSpecs(IContentType.FILE_EXTENSION_SPEC).contains(extension))
   }
 
+  /** The file extension of the model IRI, if any, e.g. `ttl` for `http://example.org/data.ttl`. */
+  def modelFileExtension(r: Req): Option[String] = getModelUri(r).toOption.flatMap(uri => Option(uri.fileExtension))
+
   def getResponseContentType(r: Req): Option[IContentType] = {
     // use list given by "type" parameter
     S.param("type").map(ContentType.parse).flatMap(matchType(_).map(_._2)) or {
       // use file extension or Accept header content negotiation
-      val uri = getModelUri(r)
-      if ((r.weightedAccept.isEmpty || r.acceptsStarStar) && uri.fileExtension == null && defaultGetAsTurtle) {
+      val extension = modelFileExtension(r)
+      if ((r.weightedAccept.isEmpty || r.acceptsStarStar) && extension.isEmpty && defaultGetAsTurtle) {
         Some(Platform.getContentTypeManager.getContentType("net.enilink.komma.contenttype.turtle"))
       } else {
-        (if (uri.fileExtension != null) matchTypeByExtension(uri.fileExtension) else None) match {
+        extension.flatMap(matchTypeByExtension) match {
           case Some((mimeType, cType)) if r.acceptsStarStar || r.weightedAccept.exists(_.matches(mimeType)) => Some(cType)
           case _ => matchType(r.weightedAccept).map(_._2)
         }
@@ -96,8 +99,7 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
       // use Content-Type header
       r.contentType.flatMap(mimeTypeToPair).flatMap(typePair => rdfContentTypes.get(typePair)) or {
         // use file extension if available
-        val uri = getModelUri(r)
-        if (uri.fileExtension != null) matchTypeByExtension(uri.fileExtension).map(_._2) else None
+        modelFileExtension(r).flatMap(matchTypeByExtension).map(_._2)
       }
     }
   }
@@ -228,13 +230,24 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
   protected def missing(r: Req, modelUri: URI): LiftResponse =
     ModelAccess.response(ModelAccess.missing(r, Globals.contextModelSet.vend.toOption), modelUri, responseHeaders)
 
-  def validModel(modelName: List[String]): Boolean = modelName.nonEmpty && modelName != List("index") || S.param("model").isDefined
+  /** Tests if the path addresses the models endpoint itself: `/models` or `/models/` (`/models/index`). */
+  def isRoot(path: List[String]): Boolean = path == Nil || path == List("index")
+
+  /** Tests if the request names a model with the parameter "model". */
+  def hasModelParam(r: Req): Boolean = S.param("model").exists(_.nonEmpty)
+
+  /** Runs `f` with the model of the request or answers with 400 if the parameter "model" is missing or invalid. */
+  protected def withModelUri(r: Req)(f: URI => Box[LiftResponse]): Box[LiftResponse] = getModelUri(r) match {
+    case Full(uri) => f(uri)
+    case Failure(msg, _, _) => Full(BadRequestResponse(msg))
+    case _ => Full(BadRequestResponse("The parameter 'model' is missing."))
+  }
 
   /*
    * ACL resources of models, similar to Solid's Web Access Control.
    *
-   * The ACL resource of a model is addressed by the URL of the model with the parameter "acl", e.g.
-   * /models/foo?acl or /models?model=<uri>&acl, and announced by a Link header with rel="acl".
+   * The ACL resource of a model is addressed by the URL of the model with the parameter "acl", i.e.
+   * /models?model=<uri>&acl, and announced by a Link header with rel="acl".
    */
 
   /** Tests if the request targets the ACL resource of a model. */
@@ -242,13 +255,10 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
     // the parameters may not include the query string if the request has a body
     r.request.queryString.exists(_.split('&').exists(_.takeWhile(_ != '=') == "acl"))
 
-  /** The URL of the ACL resource for the model of the request. */
-  def aclUrl(r: Req): String = {
-    val base = r.hostAndPath + r.uri
-    S.param("model") match {
-      case Full(model) if model.nonEmpty => base + "?model=" + urlEncode(model) + "&acl"
-      case _ => base + "?acl"
-    }
+  /** The URL of the ACL resource for a model, named as in the request. */
+  def aclUrl(r: Req, model: IModel): String = {
+    val name = S.param("model").filter(_.nonEmpty) openOr model.getURI.toString
+    r.hostAndPath + "/models?model=" + urlEncode(name) + "&acl"
   }
 
   /** The agents of the current user, see [[SecurityUtil.getAgents]]. */
@@ -259,7 +269,7 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
     case ms: ISecureModelSet =>
       def modes(agents: java.util.List[URI]) = ModelAcl.accessModes(ms, model.getURI, agents).asScala.mkString(" ")
       List(
-        "Link" -> s"""<${aclUrl(r)}>; rel="acl"""",
+        "Link" -> s"""<${aclUrl(r, model)}>; rel="acl"""",
         "WAC-Allow" -> s"""user="${modes(currentAgents)}", public="${modes(java.util.List.of(SecurityUtil.UNKNOWN_USER))}"""",
         "Access-Control-Expose-Headers" -> "Link, WAC-Allow")
     case _ => Nil
@@ -288,7 +298,7 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
   protected def rdfResponseFormat(r: Req): Option[RDFFormat] = {
     val acceptsAny = r.weightedAccept.isEmpty || r.acceptsStarStar
     // without a type parameter, a file extension or an RDF type in the Accept header, `*/*` would match any RDF type
-    val requested = S.param("type").isDefined || !acceptsAny || getModelUri(r).fileExtension != null ||
+    val requested = S.param("type").isDefined || !acceptsAny || modelFileExtension(r).isDefined ||
       matchType(r.weightedAccept.filterNot(_.theType == "*")).isDefined
     (if (requested) getResponseContentType(r) else None) match {
       case Some(ct) => Rio.getWriterFormatForMIMEType(String.valueOf(ct.getDefaultDescription.getProperty(mimeTypeProp))).toScala
@@ -374,9 +384,8 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
   def wantsHtml(r: Req): Boolean =
     r.param("type").isEmpty && r.headers("accept").exists(_.toLowerCase.contains("text/html"))
 
-  /** Tests if the request targets the list of models, i.e. `/models` or `/models/index` without a model. */
-  def isListRequest(r: Req, path: List[String]): Boolean = (path == Nil || path == List("index")) &&
-    S.param("model").isEmpty && !isAclRequest(r) && !wantsHtml(r)
+  /** Tests if the request targets the list of models, i.e. `/models` without a model. */
+  def isListRequest(r: Req): Boolean = S.param("model").isEmpty && !isAclRequest(r) && !wantsHtml(r)
 
   /** Access modes of the current user for a model. All but control if the model set has no ACLs. */
   protected def accessModes(model: IModel): List[URI] = model.getModelSet match {
@@ -417,7 +426,7 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
         val start = offset openOr 0
         val page = models.drop(start).take(limit openOr Int.MaxValue)
 
-        val self = URIs.createURI(r.hostAndPath + r.uri)
+        val self = URIs.createURI(r.hostAndPath + "/models")
         val withModes = r.params.contains("modes")
         val graph = new LinkedHashGraph
         graph.add(self, RDF.PROPERTY_TYPE, LDP_BASICCONTAINER)
@@ -449,99 +458,94 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
   }
 
   serve {
-    case ("vocab" | "models") :: _ Options _ => OkResponse()
-    case ("vocab" | "models") :: path Get req if isListRequest(req, path) => listModels(req)
-    case ("vocab" | "models") :: modelName Get req if isAclRequest(req) && validModel(modelName) =>
-      serveAcl(req, getModelUri(req))
-    case ("vocab" | "models") :: modelName Put req if isAclRequest(req) && validModel(modelName) =>
-      replaceAcl(req, getModelUri(req))
-    case ("vocab" | "models") :: modelName Delete req if isAclRequest(req) && validModel(modelName) =>
-      deleteAcl(req, getModelUri(req))
-    case ("vocab" | "models") :: _ Post req if isAclRequest(req) => MethodNotAllowedResponse()
-    case ("vocab" | "models") :: modelName Get req if validModel(modelName) =>
+    // models are only addressed by their IRIs, e.g. /models?model=http://example.org/m
+    case Req("models" :: path, _, _) if !isRoot(path) =>
+      textResponse(404, "Use /models?model=<IRI> with the absolute IRI of the model.")
+    case "models" :: _ Options _ => OkResponse()
+    case "models" :: _ Get req if isListRequest(req) => listModels(req)
+    case "models" :: _ Get req if isAclRequest(req) && hasModelParam(req) => withModelUri(req)(serveAcl(req, _))
+    case "models" :: _ Put req if isAclRequest(req) => withModelUri(req)(replaceAcl(req, _))
+    case "models" :: _ Delete req if isAclRequest(req) => withModelUri(req)(deleteAcl(req, _))
+    case "models" :: _ Post req if isAclRequest(req) => MethodNotAllowedResponse()
+    case "models" :: _ Get req if hasModelParam(req) => withModelUri(req) { modelUri =>
       S.param("query") match {
-        case Full(sparql) => sparqlRest.flatMap(_.queryModel(sparql, getModelUri(req), req))
-        case _ if getResponseContentType(req).isDefined => serveRdf(req, getModelUri(req))
-        case _ => BadRequestResponse()
+        case Full(sparql) => sparqlRest.flatMap(_.queryModel(sparql, modelUri, req))
+        case _ if getResponseContentType(req).isDefined => serveRdf(req, modelUri)
+        case _ => Full(BadRequestResponse())
       }
-    case ("vocab" | "models") :: modelName Put req =>
-      if (validModel(modelName)) {
-        clearModel(req, getModelUri(req)) match {
-          case Full(OkResponse()) =>
-            getRequestContentType(req) map (_.getDefaultDescription) match {
-              case Full(cd) =>
-                val inputStream = req.rawInputStream or {
-                  req.uploadedFiles.headOption map (_.fileStream)
-                }
-                inputStream.flatMap { in =>
-                  try {
-                    uploadRdf(req, getModelUri(req), cd, in, modifyModes)
-                  } finally {
-                    in.close()
-                  }
-                }
-              case _ => UnsupportedMediaTypeResponse()
-            }
-          case other => other
-        }
-      } else Full(BadRequestResponse("Invalid model"))
-    case ("vocab" | "models") :: modelName Post req =>
-      val response: Box[LiftResponse] = if (validModel(modelName)) {
-        S.param("query") match {
-          case Full(sparql) => sparqlRest.flatMap(_.queryModel(sparql, getModelUri(req), req))
-          case _ =>
-            req.rawInputStream match {
-              case Full(in) =>
-                // this is a standard request
+    }
+    case "models" :: _ Put req => withModelUri(req) { modelUri =>
+      clearModel(req, modelUri) match {
+        case Full(OkResponse()) =>
+          getRequestContentType(req) map (_.getDefaultDescription) match {
+            case Full(cd) =>
+              val inputStream = req.rawInputStream or {
+                req.uploadedFiles.headOption map (_.fileStream)
+              }
+              inputStream.flatMap { in =>
                 try {
-                  getRequestContentType(req) match {
-                    case Full(contentType) => uploadRdf(req, getModelUri(req), contentType.getDefaultDescription, in)
-                    case _ => Full(UnsupportedMediaTypeResponse())
-                  }
+                  uploadRdf(req, modelUri, cd, in, modifyModes)
                 } finally {
                   in.close()
                 }
-              case _ =>
-                // this is a multipart/form-data request
-                val modelUri = getModelUri(req)
-                getOrCreateModel(modelUri) map {
-                  case NotAllowedModel(_) => denied(req, modelUri)
-                  case model if !mayWrite(model, appendModes) => forbidden(req, modelUri)
-                  case model =>
-                    // individually upload each file but stop at first error
-                    req.uploadedFiles.foldLeft(Empty: Box[LiftResponse]) { case (prevErrorResponse, f) =>
-                      // upload stops with first error
-                      prevErrorResponse or {
-                        // use Content-Type header
-                        val contentTypeBox = mimeTypeToPair(f.mimeType).flatMap(rdfContentTypes.get) or {
-                          // use file extension if available
-                          val uri = URIs.createURI(f.fileName)
-                          if (uri.fileExtension != null) matchTypeByExtension(uri.fileExtension).map(_._2) else Empty
-                        }
-                        contentTypeBox match {
-                          case Full(contentType) =>
-                            val in = f.fileStream
-                            try {
-                              model.load(in, Map(IModel.OPTION_CONTENT_DESCRIPTION -> contentType.getDefaultDescription).asJava)
-                              Empty
-                            } catch {
-                              case _: AccessDeniedException => Full(forbidden(req, modelUri))
-                              case _: IOException => Full(InternalServerErrorResponse())
-                            } finally {
-                              in.close()
-                            }
-                          case _ => Full(UnsupportedMediaTypeResponse())
-                        }
-                      }
-                    } openOr OkResponse()
+              }
+            case _ => Full(UnsupportedMediaTypeResponse())
+          }
+        case other => other
+      }
+    }
+    case "models" :: _ Post req => withModelUri(req) { modelUri =>
+      val response: Box[LiftResponse] = S.param("query") match {
+        case Full(sparql) => sparqlRest.flatMap(_.queryModel(sparql, modelUri, req))
+        case _ =>
+          req.rawInputStream match {
+            case Full(in) =>
+              // this is a standard request
+              try {
+                getRequestContentType(req) match {
+                  case Full(contentType) => uploadRdf(req, modelUri, contentType.getDefaultDescription, in)
+                  case _ => Full(UnsupportedMediaTypeResponse())
                 }
-            }
-        }
-      } else Full(BadRequestResponse("Invalid model"))
+              } finally {
+                in.close()
+              }
+            case _ =>
+              // this is a multipart/form-data request
+              getOrCreateModel(modelUri) map {
+                case NotAllowedModel(_) => denied(req, modelUri)
+                case model if !mayWrite(model, appendModes) => forbidden(req, modelUri)
+                case model =>
+                  // individually upload each file but stop at first error
+                  req.uploadedFiles.foldLeft(Empty: Box[LiftResponse]) { case (prevErrorResponse, f) =>
+                    // upload stops with first error
+                    prevErrorResponse or {
+                      // use Content-Type header
+                      val contentTypeBox = mimeTypeToPair(f.mimeType).flatMap(rdfContentTypes.get) or {
+                        // use file extension if available
+                        val uri = URIs.createURI(f.fileName)
+                        if (uri.fileExtension != null) matchTypeByExtension(uri.fileExtension).map(_._2) else Empty
+                      }
+                      contentTypeBox match {
+                        case Full(contentType) =>
+                          val in = f.fileStream
+                          try {
+                            model.load(in, Map(IModel.OPTION_CONTENT_DESCRIPTION -> contentType.getDefaultDescription).asJava)
+                            Empty
+                          } catch {
+                            case _: AccessDeniedException => Full(forbidden(req, modelUri))
+                            case _: IOException => Full(InternalServerErrorResponse())
+                          } finally {
+                            in.close()
+                          }
+                        case _ => Full(UnsupportedMediaTypeResponse())
+                      }
+                    }
+                  } openOr OkResponse()
+              }
+          }
+      }
       response or Full(BadRequestResponse())
-    case ("vocab" | "models") :: modelName Delete req =>
-      if (validModel(modelName)) {
-        deleteModel(req, getModelUri(req))
-      } else Full(BadRequestResponse("Invalid model"))
+    }
+    case "models" :: _ Delete req => withModelUri(req)(deleteModel(req, _))
   }
 }

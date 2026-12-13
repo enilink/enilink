@@ -39,17 +39,9 @@ class LiftModule {
     // redirect to HTML presentation if requested by the client (e.g. for a browser)
     LiftRules.statelessRewrite.append({
       case RewriteRequest(
-        ParsePath(("vocab" | "models") :: Nil, _, _, _), _, req) if req.param("model").nonEmpty &&
+        ParsePath("models" :: Nil, _, _, _), _, req) if req.param("model").nonEmpty &&
         req.param("type").isEmpty && req.headers("accept").exists(_.toLowerCase.contains("text/html")) =>
         RewriteResponse("static" :: "ontology" :: Nil)
-
-      case RewriteRequest(ParsePath((prefix @ ("vocab" | "models")) :: first :: _, _, _, _), _, req) if first != "index" && req.param("model").isEmpty =>
-        val params = Map("model" -> req.url)
-        if (req.param("type").isEmpty && req.headers("accept").exists(_.toLowerCase.contains("text/html"))) {
-          RewriteResponse("static" :: "ontology" :: Nil, params)
-        } else {
-          RewriteResponse(prefix :: Nil, params)
-        }
 
       case RewriteRequest(
         ParsePath("sparql" :: Nil, _, _, _), _, req) if req.headers("accept").exists(_.toLowerCase.contains("text/html")) =>

@@ -5,27 +5,23 @@ import net.enilink.komma.model.IModel
 import net.enilink.platform.lift.util.Globals
 import net.liftweb.common.{Box, Empty, Full}
 import net.liftweb.http.{ContentType, Req}
+import net.liftweb.util.Helpers.tryo
 import org.eclipse.rdf4j.query.resultio.QueryResultIO
 import org.eclipse.rdf4j.rio.Rio
 
 object Util {
-  def getModelUri(r: Req): URI = {
+  /**
+   * The model of a request, given as an absolute IRI by the parameter "model".
+   *
+   * @return `Empty` if the parameter is missing, a `Failure` if it isn't an absolute IRI
+   */
+  def getModelUri(r: Req): Box[URI] =
     // Globals.contextModel is full if the model already exists
-    Globals.contextModel.vend.dmap{
-      // model does not exists
-      r.param("model") match {
-        // use model parameter if it is specified
-        case Full(name) if name.nonEmpty =>
-          val uri = URIs.createURI(name)
-          if (uri.isRelative) {
-            throw new IllegalArgumentException(s"Invalid relative model URI '$uri'.")
-          }
-          uri
-        // fall back to request URL as model name
-        case _ => URIs.createURI(r.hostAndPath + r.uri)
+    Globals.contextModel.vend.map(_.getURI) or {
+      r.param("model").filter(_.nonEmpty).flatMap { name =>
+        tryo(URIs.createURI(name)).filter(!_.isRelative) ?~ s"Invalid model '$name': an absolute IRI is required."
       }
-    }(_.getURI)
-  }
+    }
 
   def getModel(modelUri: URI): Box[IModel] = Globals.contextModelSet.vend flatMap { modelSet =>
     Box.legacyNullTest(modelSet.getModel(modelUri, false)) or {
