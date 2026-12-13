@@ -2,6 +2,7 @@ package net.enilink.platform.ldp
 
 import net.enilink.komma.core._
 import net.enilink.komma.model.{IModel, IModelSet}
+import net.enilink.platform.core.security.SecurityUtil
 import net.enilink.platform.lift.util.Globals
 import net.enilink.vocab.rdf.RDF
 import net.liftweb.common.{Box, Empty, Failure, Full}
@@ -147,7 +148,7 @@ object GenericLdpService extends LDPHelper with ModelLdpSupport {
     }
 
   protected def readableModels(ms: IModelSet): List[IModel] =
-    ms.getModels.asScala.toList.filter(canRead).sortBy(_.getURI.toString)
+    SecurityUtil.readableModels(ms, contextAgents).asScala.toList
 
   /** All IRI subjects of the given model, limited to [[MAX_MEMBERS]]. */
   protected def subjects(model: IModel): List[IReference] = {

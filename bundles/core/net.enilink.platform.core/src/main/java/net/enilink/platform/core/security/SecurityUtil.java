@@ -3,9 +3,11 @@ package net.enilink.platform.core.security;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import javax.security.auth.Subject;
 
@@ -14,6 +16,8 @@ import net.enilink.komma.core.IReference;
 import net.enilink.komma.core.URI;
 import net.enilink.komma.core.URIs;
 import net.enilink.komma.em.concepts.IResource;
+import net.enilink.komma.model.IModel;
+import net.enilink.komma.model.IModelSet;
 import net.enilink.platform.security.auth.EnilinkGroupPrincipal;
 import net.enilink.platform.security.auth.EnilinkPrincipal;
 import net.enilink.vocab.acl.ENILINKACL;
@@ -175,6 +179,34 @@ public class SecurityUtil {
 		// checks each agent on its own, as ISecureModelSet caches the results
 		// per agent
 		return agents.stream().anyMatch(agent -> modelSet.isReadableBy(model, agent));
+	}
+
+	/**
+	 * Tests if one of the <code>agents</code> may read a model of
+	 * <code>modelSet</code>. Models of a model set that is not an
+	 * {@link ISecureModelSet} are always readable.
+	 *
+	 * @see #readableModels(IModelSet, Collection)
+	 */
+	public static boolean isReadable(IModelSet modelSet, IReference model, Collection<? extends IReference> agents) {
+		return !(modelSet instanceof ISecureModelSet sms) || isReadableBy(sms, model, agents);
+	}
+
+	/**
+	 * Returns the models of <code>modelSet</code> that one of the
+	 * <code>agents</code> may read, sorted by their URIs. Each model is checked
+	 * with {@link #isReadable(IModelSet, IReference, Collection)} against its own
+	 * model set, so all models are returned if the model set is not an
+	 * {@link ISecureModelSet}.
+	 * <p>
+	 * This is the common read check for listings of models, so that models
+	 * which an agent can't read are left out everywhere.
+	 */
+	public static List<IModel> readableModels(IModelSet modelSet, Collection<? extends IReference> agents) {
+		return modelSet.getModels().stream()
+				.filter(m -> isReadable(m.getModelSet(), m.getURI(), agents))
+				.sorted(Comparator.comparing(m -> m.getURI().toString()))
+				.collect(Collectors.toList());
 	}
 
 	/**

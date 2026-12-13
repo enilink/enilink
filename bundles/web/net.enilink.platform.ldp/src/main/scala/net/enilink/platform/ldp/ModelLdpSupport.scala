@@ -1,6 +1,6 @@
 package net.enilink.platform.ldp
 
-import net.enilink.komma.core.{IReference, IStatement, IValue, Statement}
+import net.enilink.komma.core.{IReference, IStatement, IValue, Statement, URI}
 import net.enilink.komma.model.IModel
 import net.enilink.platform.core.security.{ISecureModelSet, SecurityUtil}
 import net.enilink.platform.lift.util.Globals
@@ -17,10 +17,8 @@ trait ModelLdpSupport {
   self: LDPHelper =>
 
   /** Same check as [[net.enilink.platform.lift.util.NotAllowedModel]], for the user and their groups. */
-  protected def canRead(m: IModel): Boolean = m.getModelSet match {
-    case sms: ISecureModelSet => SecurityUtil.isReadableBy(sms, m.getURI, contextAgents)
-    case _ => true
-  }
+  protected def canRead(m: IModel): Boolean =
+    SecurityUtil.isReadable(m.getModelSet, m.getURI, contextAgents)
 
   /**
    * Tests if the current user, directly or through one of their groups, may change the model in any way
@@ -32,7 +30,7 @@ trait ModelLdpSupport {
   }
 
   /** The current user and their groups. */
-  private def contextAgents = SecurityUtil.getAgents(Globals.contextUser.vend.getURI)
+  protected def contextAgents: java.util.List[URI] = SecurityUtil.getAgents(Globals.contextUser.vend.getURI)
 
   /** Concise bounded description: asserted triples of the resource and, recursively, of its blank nodes. */
   protected def describe(model: IModel, resource: IReference): List[IStatement] = {

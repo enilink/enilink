@@ -40,3 +40,31 @@ Javadoc of `net.enilink.platform.security.oidc.OidcLoginModule`.
 
 The https://linkedfactory.github.io/linkedfactory-pod/[LinkedFactory Pod documentation]
 describes a complete setup with Entra ID and Keycloak.
+
+== List the models
+
+`GET /models` returns the models that the current user may read as an LDP basic container.
+Models that the user can't read are left out, and anonymous users get the public models.
+
+[source,text]
+----
+curl -H 'Accept: text/turtle' -u user:password 'http://localhost:8080/models?modes'
+----
+
+[source,turtle]
+----
+</models> a ldp:BasicContainer ;
+  ldp:contains <http://example.org/m1> .
+<http://example.org/m1> a models:Model ;
+  acl:mode acl:Read, acl:Write, acl:Append .
+----
+
+The response format follows the `Accept` header or the `type` parameter, Turtle by default;
+unsupported types are answered with `415`. Browsers that accept `text/html` get the models page instead.
+`/models/index` and `/vocab` behave the same. The parameters are optional:
+
+`q`:: only models whose IRI contains this text, ignoring case
+`limit`, `offset`:: return one page; a `Link` header with `rel="next"` points to the next page
+`modes`:: add the access modes of the current user to each model (one ACL lookup per model)
+
+The LDP root container `GET /ldp/` lists the same models.

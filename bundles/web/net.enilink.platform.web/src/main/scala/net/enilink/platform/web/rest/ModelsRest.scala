@@ -1,18 +1,19 @@
 package net.enilink.platform.web.rest
 
-import net.enilink.komma.core.{IReference, KommaException, URI, URIs}
-import net.enilink.komma.model.{IModel, ModelPlugin}
+import net.enilink.komma.core.{IReference, KommaException, LinkedHashGraph, URI, URIs}
+import net.enilink.komma.model.{IModel, MODELS, ModelPlugin}
 import net.enilink.platform.core.security.ModelAcl.ModelAclException
 import net.enilink.platform.core.security.{AccessDeniedException, ISecureModelSet, ModelAcl, SecurityUtil}
 import net.enilink.platform.lift.rest.CorsHelper
 import net.enilink.platform.lift.util.{Globals, ModelAccess, NotAllowedModel}
 import net.enilink.vocab.acl.{ENILINKACL, WEBACL}
 import net.enilink.vocab.foaf.FOAF
+import net.enilink.vocab.rdf.RDF
 import net.liftweb.common.Box.{box2Option, option2Box}
 import net.liftweb.common.{Box, Empty, Failure, Full}
 import net.liftweb.http.rest.RestHelper
 import net.liftweb.http.{ContentType, InMemoryResponse, LiftResponse, MethodNotAllowedResponse, OutputStreamResponse, Req, S}
-import net.liftweb.util.Helpers.urlEncode
+import net.liftweb.util.Helpers.{asInt, urlEncode}
 import org.eclipse.core.runtime.content.{IContentDescription, IContentType}
 import org.eclipse.core.runtime.{Platform, QualifiedName}
 import org.eclipse.rdf4j.rio.helpers.{JSONLDSettings, XMLParserSettings}
@@ -283,15 +284,21 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
       }
     }
 
-  /** The RDF format for an ACL response, Turtle by default. */
-  protected def aclResponseFormat(r: Req): Option[RDFFormat] = getResponseContentType(r) match {
-    case Some(ct) => Rio.getWriterFormatForMIMEType(String.valueOf(ct.getDefaultDescription.getProperty(mimeTypeProp))).toScala
-    case None if r.weightedAccept.isEmpty || r.acceptsStarStar => Some(RDFFormat.TURTLE)
-    case None => None
+  /** The RDF format for responses that are written with Rio, like ACLs or the list of models. Turtle by default. */
+  protected def rdfResponseFormat(r: Req): Option[RDFFormat] = {
+    val acceptsAny = r.weightedAccept.isEmpty || r.acceptsStarStar
+    // without a type parameter, a file extension or an RDF type in the Accept header, `*/*` would match any RDF type
+    val requested = S.param("type").isDefined || !acceptsAny || getModelUri(r).fileExtension != null ||
+      matchType(r.weightedAccept.filterNot(_.theType == "*")).isDefined
+    (if (requested) getResponseContentType(r) else None) match {
+      case Some(ct) => Rio.getWriterFormatForMIMEType(String.valueOf(ct.getDefaultDescription.getProperty(mimeTypeProp))).toScala
+      case None if acceptsAny => Some(RDFFormat.TURTLE)
+      case None => None
+    }
   }
 
   def serveAcl(r: Req, modelUri: URI): Box[LiftResponse] = withAclControl(r, modelUri) { (model, acl) =>
-    aclResponseFormat(r) match {
+    rdfResponseFormat(r) match {
       case Some(format) =>
         val rdf = RdfConversions.toRdf4j(acl.read())
         rdf.setNamespace("acl", WEBACL.NAMESPACE)
@@ -355,8 +362,95 @@ class ModelsRest(val sparqlRest : Option[SparqlRest] = None) extends RestHelper 
     }
   }
 
+  /*
+   * The list of models that the current user may read, as an LDP basic container.
+   */
+
+  val LDP_NAMESPACE = "http://www.w3.org/ns/ldp#"
+  val LDP_BASICCONTAINER: URI = URIs.createURI(LDP_NAMESPACE + "BasicContainer")
+  val LDP_CONTAINS: URI = URIs.createURI(LDP_NAMESPACE + "contains")
+
+  /** Tests if the client asks for an HTML page instead of RDF, like the rewrites in `LiftModule`. */
+  def wantsHtml(r: Req): Boolean =
+    r.param("type").isEmpty && r.headers("accept").exists(_.toLowerCase.contains("text/html"))
+
+  /** Tests if the request targets the list of models, i.e. `/models` or `/models/index` without a model. */
+  def isListRequest(r: Req, path: List[String]): Boolean = (path == Nil || path == List("index")) &&
+    S.param("model").isEmpty && !isAclRequest(r) && !wantsHtml(r)
+
+  /** Access modes of the current user for a model. All but control if the model set has no ACLs. */
+  protected def accessModes(model: IModel): List[URI] = model.getModelSet match {
+    case ms: ISecureModelSet => ModelAcl.accessModes(ms, model.getURI, currentAgents).asScala.toList.flatMap {
+      case "read" => Some(WEBACL.MODE_READ)
+      case "write" => Some(WEBACL.MODE_WRITE)
+      case "append" => Some(WEBACL.MODE_APPEND)
+      case "control" => Some(WEBACL.MODE_CONTROL)
+      case _ => None
+    }
+    case _ => List(WEBACL.MODE_READ, WEBACL.MODE_WRITE, WEBACL.MODE_APPEND)
+  }
+
+  /** A non-negative integer parameter: `Empty` if it isn't given, a `Failure` if it is invalid. */
+  protected def nonNegativeParam(name: String): Box[Int] = S.param(name).filter(_.nonEmpty) match {
+    case Full(value) => asInt(value).filter(_ >= 0) or Failure(s"Invalid value for parameter $name: $value")
+    case _ => Empty
+  }
+
+  /**
+   * Lists the models that the current user may read as an LDP basic container. Unreadable models are left out
+   * entirely, so their existence doesn't leak. The LDP root container `/ldp/` offers the same list.
+   *
+   * Parameters:
+   *  - `q`: only models whose IRI contains this string, ignoring case
+   *  - `limit`, `offset`: paging, a `Link` header with `rel="next"` points to the next page
+   *  - `modes`: adds the access modes of the current user to each model, e.g. `<m> acl:mode acl:Read`
+   */
+  def listModels(r: Req): Box[LiftResponse] = (nonNegativeParam("limit"), nonNegativeParam("offset")) match {
+    case (f: Failure, _) => Full(BadRequestResponse(f.msg))
+    case (_, f: Failure) => Full(BadRequestResponse(f.msg))
+    case (limit, offset) => rdfResponseFormat(r) match {
+      case None => Full(UnsupportedMediaTypeResponse())
+      case Some(format) => Globals.contextModelSet.vend map { ms =>
+        val query = S.param("q").map(_.trim.toLowerCase).filter(_.nonEmpty)
+        val models = SecurityUtil.readableModels(ms, currentAgents).asScala.toList
+          .filter(m => query.forall(m.getURI.toString.toLowerCase.contains(_)))
+        val start = offset openOr 0
+        val page = models.drop(start).take(limit openOr Int.MaxValue)
+
+        val self = URIs.createURI(r.hostAndPath + r.uri)
+        val withModes = r.params.contains("modes")
+        val graph = new LinkedHashGraph
+        graph.add(self, RDF.PROPERTY_TYPE, LDP_BASICCONTAINER)
+        page.foreach { m =>
+          graph.add(self, LDP_CONTAINS, m.getURI)
+          graph.add(m.getURI, RDF.PROPERTY_TYPE, MODELS.TYPE_MODEL)
+          if (withModes) accessModes(m).foreach(graph.add(m.getURI, WEBACL.PROPERTY_MODE, _))
+        }
+        val rdf = RdfConversions.toRdf4j(graph)
+        rdf.setNamespace("ldp", LDP_NAMESPACE)
+        rdf.setNamespace("models", MODELS.NAMESPACE)
+        if (withModes) rdf.setNamespace("acl", WEBACL.NAMESPACE)
+        val out = new ByteArrayOutputStream
+        Rio.write(rdf, out, format)
+
+        val next = limit.filter(start + _ < models.size).map { l =>
+          val params = r.params.toList.filter(_._1 != "offset")
+            .flatMap { case (k, vs) => vs.map(v => if (v.isEmpty) urlEncode(k) else urlEncode(k) + "=" + urlEncode(v)) }
+          val url = (params :+ s"offset=${start + l}").mkString(self.toString + "?", "&", "")
+          s"""<$url>; rel="next""""
+        }
+        val links = s"""<$LDP_BASICCONTAINER>; rel="type"""" :: next.toList
+        InMemoryResponse(out.toByteArray,
+          ("Content-Type" -> (format.getDefaultMIMEType + "; charset=utf-8")) :: ("Link" -> links.mkString(", ")) ::
+            ("Vary" -> "Accept") :: ("Access-Control-Expose-Headers" -> "Link") :: responseHeaders,
+          responseCookies, 200)
+      }
+    }
+  }
+
   serve {
     case ("vocab" | "models") :: _ Options _ => OkResponse()
+    case ("vocab" | "models") :: path Get req if isListRequest(req, path) => listModels(req)
     case ("vocab" | "models") :: modelName Get req if isAclRequest(req) && validModel(modelName) =>
       serveAcl(req, getModelUri(req))
     case ("vocab" | "models") :: modelName Put req if isAclRequest(req) && validModel(modelName) =>
