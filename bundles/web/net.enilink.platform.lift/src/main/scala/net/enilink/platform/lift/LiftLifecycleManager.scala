@@ -9,7 +9,7 @@ import net.enilink.komma.model.base.SimpleURIMapRule
 import net.enilink.platform.core.{IContext, IContextProvider, ISession}
 import net.enilink.platform.core.security.SecurityUtil
 import net.enilink.platform.lift.sitemap.{Menus, ModelSpec, SiteMapXml}
-import net.enilink.platform.lift.util.Globals
+import net.enilink.platform.lift.util.{Globals, ModelAccess}
 import net.liftweb.common.Box.box2Option
 import net.liftweb.common.{Box, Empty, Full, Loggable}
 import net.liftweb.http.LiftRulesMocker.toLiftRules
@@ -23,6 +23,15 @@ import org.slf4j.LoggerFactory
 import java.util
 import scala.compiletime.uninitialized
 import scala.jdk.CollectionConverters._
+
+object LiftLifecycleManager {
+	/**
+	 * The order in which Lift-powered bundles are booted: by start level and, for equal start levels, by symbolic
+	 * name. The bundle tracker doesn't keep an order, so the name makes the order the same for every start.
+	 */
+	def bootOrder(bundles: Seq[(Bundle, LiftBundleConfig)]): Seq[(Bundle, LiftBundleConfig)] =
+		bundles.sortBy((bundle, config) => (config.startLevel, Option(bundle.getSymbolicName).getOrElse(""), bundle.getBundleId))
+}
 
 @Component(service = Array(classOf[LiftLifecycleManager]))
 class LiftLifecycleManager extends Loggable {
@@ -161,14 +170,17 @@ class LiftLifecycleManager extends Loggable {
 		// Force the request to be UTF-8
 		LiftRules.early.append(_.setCharacterEncoding("UTF-8"))
 
-		val bundlesByStartLevel = bundles.entrySet.asScala.toSeq.sortBy(_.getValue.startLevel)
-		bundlesByStartLevel foreach { entry =>
+		val bundlesByStartLevel = LiftLifecycleManager.bootOrder(bundles.entrySet.asScala.toSeq.map(e => e.getKey -> e.getValue))
+		bundlesByStartLevel foreach { (bundle, config) =>
 			// boot bundle as system user to allow modifications of RDF data
 			Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () => {
-				val bundle = entry.getKey
-				bootBundle(bundle, entry.getValue)
+				bootBundle(bundle, config)
 			})
 		}
+
+		// check access to the context model after the services of all modules,
+		// so that they can answer unreadable models in their own error format
+		LiftRules.dispatch.append(ModelAccess.dispatch)
 
 		// allow "classpath/webjars" to be served
 		ResourceServer.allow {
@@ -178,7 +190,7 @@ class LiftLifecycleManager extends Loggable {
 		// set the sitemap function
 		// applies chained mutators from all lift bundles to an empty sitemap
 		LiftRules.setSiteMapFunc(() => Box.legacyNullTest(bundleTracker).map { tracker =>
-			val siteMapMutator = bundlesByStartLevel.map(_.getValue).foldLeft((sm: SiteMap) => sm) {
+			val siteMapMutator = bundlesByStartLevel.map(_._2).foldLeft((sm: SiteMap) => sm) {
 				(prev, config) =>
 					config.sitemapMutator match {
 						case Full(m) => prev.andThen(m)

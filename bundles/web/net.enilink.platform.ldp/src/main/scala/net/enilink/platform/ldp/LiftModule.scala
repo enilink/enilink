@@ -8,8 +8,8 @@ import net.liftweb.http.LiftRules
 class LiftModule {
   def boot(): Unit = {
     LiftRules.dispatch.append(GenericLdpService)
-    // unreadable models are answered by the NotAllowedModel check of the lift module before;
-    // FilesLdpService also checks write access and models outside the context model set
+    // FilesLdpService checks read and write access itself and answers in its own error format;
+    // the generic ModelAccess.dispatch of the lift module is only appended after all modules have booted
     LiftRules.dispatch.append(FilesLdpService)
   }
 }
