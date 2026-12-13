@@ -23,7 +23,6 @@ import net.enilink.komma.core.ITransaction;
 import net.enilink.komma.core.KommaException;
 import net.enilink.komma.core.LinkedHashGraph;
 import net.enilink.komma.core.Statement;
-import net.enilink.komma.core.StatementPattern;
 import net.enilink.komma.core.URI;
 import net.enilink.komma.model.IModelSet;
 import net.enilink.vocab.acl.ENILINKACL;
@@ -298,8 +297,12 @@ public class ModelAcl {
 		if (ownTx) {
 			tx.begin();
 		}
+		// the changes are recorded to undo them within a transaction of the
+		// caller that can't simply be rolled back
+		List<IStatement> removed = new ArrayList<>();
+		List<IStatement> added = new ArrayList<>();
 		try {
-			removeAuthorizations();
+			removed.addAll(removeAuthorizations());
 			for (List<IStatement> stmts : newAuths.values()) {
 				IReference auth = new BlankNode();
 				List<IStatement> add = new ArrayList<>();
@@ -310,10 +313,15 @@ public class ModelAcl {
 					}
 				}
 				em.add(add);
+				added.addAll(add);
 			}
 			if (changeOwner) {
-				em.remove(Collections.singleton(new StatementPattern(model, WEBACL.PROPERTY_OWNER, null)));
-				em.add(Collections.singleton(new Statement(model, WEBACL.PROPERTY_OWNER, newOwner)));
+				List<IStatement> owners = match(model, WEBACL.PROPERTY_OWNER, null);
+				em.remove(owners);
+				removed.addAll(owners);
+				Statement owner = new Statement(model, WEBACL.PROPERTY_OWNER, newOwner);
+				em.add(Collections.singleton(owner));
+				added.add(owner);
 			} else if (!agents.isEmpty() && !hasControl(agents)) {
 				throw new ModelAclException(ModelAclException.Reason.CONFLICT,
 						"The change would remove your control access to " + model);
@@ -322,10 +330,33 @@ public class ModelAcl {
 				tx.commit();
 			}
 		} catch (RuntimeException e) {
-			if (ownTx && tx.isActive()) {
-				tx.rollback();
+			if (ownTx) {
+				if (tx.isActive()) {
+					tx.rollback();
+				}
+			} else {
+				undo(removed, added, e);
 			}
 			throw e;
+		}
+	}
+
+	/**
+	 * Reverts the changes of {@link #replace(IGraph, Collection)} within a
+	 * transaction of the caller. If this fails, the caller's transaction is
+	 * marked for rollback so that the changes can't be committed.
+	 */
+	protected void undo(List<IStatement> removed, List<IStatement> added, RuntimeException cause) {
+		IEntityManager em = em();
+		try {
+			em.remove(added);
+			em.add(removed);
+		} catch (RuntimeException e) {
+			cause.addSuppressed(e);
+			ITransaction tx = em.getTransaction();
+			if (tx.isActive()) {
+				tx.setRollbackOnly();
+			}
 		}
 	}
 
@@ -344,9 +375,12 @@ public class ModelAcl {
 	/**
 	 * Removes the authorizations of the model. Authorizations that also grant
 	 * access to other resources are kept but lose their grant for the model.
+	 *
+	 * @return The removed statements
 	 */
-	protected void removeAuthorizations() {
+	protected List<IStatement> removeAuthorizations() {
 		IEntityManager em = em();
+		List<IStatement> removed = new ArrayList<>();
 		for (IReference auth : authorizations()) {
 			List<IStatement> stmts = match(auth, null, null);
 			boolean shared = stmts.stream()
@@ -354,11 +388,15 @@ public class ModelAcl {
 							|| WEBACL.PROPERTY_ACCESSTO.equals(stmt.getPredicate())
 									&& !model.equals(stmt.getObject()));
 			if (shared) {
-				em.remove(Collections.singleton(new StatementPattern(auth, WEBACL.PROPERTY_ACCESSTO, model)));
+				Statement accessTo = new Statement(auth, WEBACL.PROPERTY_ACCESSTO, model);
+				em.remove(Collections.singleton(accessTo));
+				removed.add(accessTo);
 			} else {
 				em.remove(stmts);
+				removed.addAll(stmts);
 			}
 		}
+		return removed;
 	}
 
 	/**
