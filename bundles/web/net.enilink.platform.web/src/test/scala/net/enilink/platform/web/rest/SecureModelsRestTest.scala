@@ -106,7 +106,7 @@ class SecureModelsRestTest {
 
   def request(user: URI, httpMethod: String, model: URI, data: Option[String] = None): Box[LiftResponse] = {
     // the model is addressed by the request URL
-    val req = new MockHttpServletRequest(model.toString) {
+    val req = new MockHttpServletRequest("http://foo.com/models?model=" + java.net.URLEncoder.encode(model.toString, "UTF-8")) {
       method = httpMethod
       data.foreach(d => body_=(d, "text/turtle"))
     }

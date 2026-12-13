@@ -41,7 +41,14 @@ Javadoc of `net.enilink.platform.security.oidc.OidcLoginModule`.
 The https://linkedfactory.github.io/linkedfactory-pod/[LinkedFactory Pod documentation]
 describes a complete setup with Entra ID and Keycloak.
 
-== List the models
+== Access models over HTTP
+
+A model is addressed by its absolute IRI with the parameter `model`, e.g.
+`/models?model=http%3A%2F%2Fexample.org%2Fm1`. `GET` returns its data, `PUT` replaces it,
+`POST` adds data and `DELETE` removes the model. The ACL resource of a model is
+`/models?model=...&acl`. Paths below `/models`, such as `/models/m1`, don't name models.
+
+=== List the models
 
 `GET /models` returns the models that the current user may read as an LDP basic container.
 Models that the user can't read are left out, and anonymous users get the public models.
@@ -61,7 +68,7 @@ curl -H 'Accept: text/turtle' -u user:password 'http://localhost:8080/models?mod
 
 The response format follows the `Accept` header or the `type` parameter, Turtle by default;
 unsupported types are answered with `415`. Browsers that accept `text/html` get the models page instead.
-`/models/index` and `/vocab` behave the same. The parameters are optional:
+The parameters are optional:
 
 `q`:: only models whose IRI contains this text, ignoring case
 `limit`, `offset`:: return one page; a `Link` header with `rel="next"` points to the next page

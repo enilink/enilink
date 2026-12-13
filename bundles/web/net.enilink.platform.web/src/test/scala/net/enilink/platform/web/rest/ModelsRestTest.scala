@@ -7,7 +7,7 @@ import net.enilink.komma.model.*
 import net.enilink.platform.lift.util.Globals
 import net.liftweb.common.{Box, Full}
 import net.liftweb.http.provider.servlet.HTTPRequestServlet
-import net.liftweb.http.{BasicResponse, InMemoryResponse, LiftResponse, OutputStreamResponse, Req}
+import net.liftweb.http.{BasicResponse, CurrentReq, InMemoryResponse, LiftResponse, OutputStreamResponse, Req}
 import org.junit.jupiter.api.{AfterAll, BeforeAll, Test}
 import org.junit.jupiter.api.Assertions.*
 import org.json4s.*
@@ -57,6 +57,9 @@ class ModelsRestTest {
   }
   val baseUrl = "http://foo.com/models"
 
+  /** The URL of a model with the given IRI. */
+  def modelUrl(model: String): String = baseUrl + "?model=" + java.net.URLEncoder.encode(model, "UTF-8")
+
   def toReq(httpRequest: HttpServletRequest): Req = {
     Req(new HTTPRequestServlet(httpRequest, null), Nil, System.nanoTime)
   }
@@ -78,14 +81,14 @@ class ModelsRestTest {
   @Test
   def postAndGetRequest(): Unit = {
     // support post request
-    val postReq = new MockHttpServletRequest(baseUrl + "/test-model") {
+    val postReq = new MockHttpServletRequest(modelUrl(baseUrl + "/test-model")) {
       method = "POST"
       body_=("<t:s> <t:p> <t:o> .", "text/turtle")
     }
     assertEquals(200, modelsRest(toReq(postReq))().map(_.toResponse.code).getOrElse(-1))
 
     // support get request
-    val getReq = new MockHttpServletRequest(baseUrl + "/test-model") {
+    val getReq = new MockHttpServletRequest(modelUrl(baseUrl + "/test-model")) {
       method = "GET"
       headers = (("Accept", "text/turtle" :: Nil) :: Nil).toMap
     }
@@ -97,14 +100,14 @@ class ModelsRestTest {
 
   @Test
   def postAndGetJsonLD(): Unit = {
-    val postReq = new MockHttpServletRequest(baseUrl + "/test-model") {
+    val postReq = new MockHttpServletRequest(modelUrl(baseUrl + "/test-model")) {
       method = "POST"
       body_=("""{"@id": "t:s",  "t:p": {"@id": "t:o"}}""", "application/ld+json")
     }
     assertEquals(200, modelsRest(toReq(postReq))().map(_.toResponse.code).getOrElse(-1))
 
     // support get request
-    val getReq = new MockHttpServletRequest(baseUrl + "/test-model") {
+    val getReq = new MockHttpServletRequest(modelUrl(baseUrl + "/test-model")) {
       method = "GET"
       headers = (("Accept", "application/ld+json" :: Nil) :: Nil).toMap
     }
@@ -126,9 +129,31 @@ class ModelsRestTest {
   }
 
   @Test
+  def modelsAreOnlyAddressedByAbsoluteIris(): Unit = {
+    def code(url: String, requestMethod: String): Int = {
+      val req = toReq(new MockHttpServletRequest(url) {
+        method = requestMethod
+        headers = Map("Accept" -> List("text/turtle"))
+        if (requestMethod != "GET") body_=("<t:s> <t:p> <t:o> .", "text/turtle")
+      })
+      if (CurrentReq.doWith(req)(MockModelsRest.isDefinedAt(req))) modelsRest(req)().map(_.toResponse.code).getOrElse(-1) else -1
+    }
+    // paths below /models don't name models
+    for (m <- List("GET", "PUT", "POST", "DELETE")) {
+      assertEquals(404, code(baseUrl + "/relative-model", m), m)
+    }
+    // relative IRIs are rejected
+    for (m <- List("GET", "PUT", "POST", "DELETE")) {
+      assertEquals(400, code(baseUrl + "?model=relative-model", m), m)
+    }
+    // the endpoint /vocab doesn't exist anymore
+    assertEquals(-1, code("http://foo.com/vocab?model=" + java.net.URLEncoder.encode(baseUrl + "/x", "UTF-8"), "GET"))
+  }
+
+  @Test
   def postRequestInvalidData(): Unit = {
     // reject post request with invalid data
-    val invalidPostReq = new MockHttpServletRequest(baseUrl + "/test-model-invalid-data") {
+    val invalidPostReq = new MockHttpServletRequest(modelUrl(baseUrl + "/test-model-invalid-data")) {
       method = "POST"
       body_=("<t:s> _invalid_ <t:p> <t:o> .", "text/turtle")
     }
@@ -139,7 +164,7 @@ class ModelsRestTest {
   @Test
   def putCreateNonExistingModel(): Unit = {
     val modelName = "put-model-create"
-    val putReq = new MockHttpServletRequest(baseUrl + s"/$modelName") {
+    val putReq = new MockHttpServletRequest(modelUrl(baseUrl + s"/$modelName")) {
       method = "PUT"
       body_=("<t:s> <t:p> <t:o> .", "text/turtle")
     }
@@ -147,7 +172,7 @@ class ModelsRestTest {
     assertEquals(200, modelsRest(toReq(putReq))().map(_.toResponse.code).getOrElse(-1))
 
     // Verify model exists by GET
-    val getReq = new MockHttpServletRequest(baseUrl + s"/$modelName") {
+    val getReq = new MockHttpServletRequest(modelUrl(baseUrl + s"/$modelName")) {
       method = "GET"
       headers = (("Accept", "text/turtle" :: Nil) :: Nil).toMap
     }
@@ -161,21 +186,21 @@ class ModelsRestTest {
   def putOverwriteExistingModel(): Unit = {
     val modelName = "put-model-overwrite"
     // First, create the model with initial data
-    val putReq1 = new MockHttpServletRequest(baseUrl + s"/$modelName") {
+    val putReq1 = new MockHttpServletRequest(modelUrl(baseUrl + s"/$modelName")) {
       method = "PUT"
       body_=("<t:s> <t:p> <t:o1> .", "text/turtle")
     }
     assertEquals(200, modelsRest(toReq(putReq1))().map(_.toResponse.code).getOrElse(-1))
 
     // Overwrite the model with new data
-    val putReq2 = new MockHttpServletRequest(baseUrl + s"/$modelName") {
+    val putReq2 = new MockHttpServletRequest(modelUrl(baseUrl + s"/$modelName")) {
       method = "PUT"
       body_=("<t:s> <t:p> <t:o2> .", "text/turtle")
     }
     assertEquals(200, modelsRest(toReq(putReq2))().map(_.toResponse.code).getOrElse(-1))
 
     // Verify model exists by GET
-    val getReq = new MockHttpServletRequest(baseUrl + s"/$modelName") {
+    val getReq = new MockHttpServletRequest(modelUrl(baseUrl + s"/$modelName")) {
       method = "GET"
       headers = (("Accept", "text/turtle" :: Nil) :: Nil).toMap
     }
@@ -198,7 +223,7 @@ class ModelsRestTest {
     val importB = s"<$parentModel> <$imports> <$modelB> ."
 
     def upload(modelUri: String, requestMethod: String, data: String): Unit = {
-      val req = new MockHttpServletRequest(modelUri) {
+      val req = new MockHttpServletRequest(modelUrl(modelUri)) {
         method = requestMethod
         body_=(data, "text/turtle")
       }

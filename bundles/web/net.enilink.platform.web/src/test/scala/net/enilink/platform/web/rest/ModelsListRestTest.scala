@@ -157,11 +157,9 @@ class ModelsListRestTest {
   }
 
   @Test
-  def indexAndVocabPaths(): Unit = {
-    assertEquals(List(privateModel, sharedModel, publicModel),
-      contained(parse(request(alice, baseUrl + "/index")), baseUrl + "/index"))
-    assertEquals(List(publicModel),
-      contained(parse(request(bob, "http://foo.com/vocab")), "http://foo.com/vocab"))
+  def trailingSlash(): Unit = {
+    // Lift maps /models/ to /models/index
+    assertEquals(List(privateModel, sharedModel, publicModel), contained(parse(request(alice, baseUrl + "/index"))))
   }
 
   @Test

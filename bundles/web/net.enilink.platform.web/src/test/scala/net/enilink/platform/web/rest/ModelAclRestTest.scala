@@ -29,6 +29,8 @@ class ModelAclRestTest {
 
   val baseUrl = "http://foo.com/models"
   val modelUri: URI = URIs.createURI(baseUrl + "/acl-test")
+  val modelUrl: String = baseUrl + "?model=" + java.net.URLEncoder.encode(modelUri.toString, "UTF-8")
+  val aclUrl: String = modelUrl + "&acl"
 
   var modelSet: IModelSet = uninitialized
 
@@ -67,7 +69,7 @@ class ModelAclRestTest {
     modelSet.dispose()
   }
 
-  def request(user: URI, httpMethod: String, url: String = baseUrl + "/acl-test?acl",
+  def request(user: URI, httpMethod: String, url: String = aclUrl,
               accept: String = "text/turtle", content: Option[(String, String)] = None): BasicResponse = {
     val httpReq = new MockHttpServletRequest(url) {
       method = httpMethod
@@ -109,17 +111,18 @@ class ModelAclRestTest {
     assertTrue(body.contains("acl:owner"), body)
     assertTrue(body.contains("enilink:user:carl"), body)
     assertTrue(body.contains("acl:Read"), body)
-    assertEquals(Some(s"""<$baseUrl/acl-test?acl>; rel="acl""""), header(response, "Link"))
+    assertEquals(Some(s"""<$aclUrl>; rel="acl""""), header(response, "Link"))
   }
 
   @Test
-  def aclOfModelGivenByParameter(): Unit = {
-    val url = s"$baseUrl?model=${java.net.URLEncoder.encode(modelUri.toString, "UTF-8")}&acl"
-    val response = request(alice, "GET", url, accept = "application/ld+json")
+  def aclRequiresAbsoluteModelIri(): Unit = {
+    val response = request(alice, "GET", accept = "application/ld+json")
     assertEquals(200, response.code)
     assertTrue(bodyOf(response).contains("enilink:user:carl"))
-    assertTrue(header(response, "Link").exists(_.contains("?model=http%3A%2F%2Ffoo.com%2Fmodels%2Facl-test&acl")),
-      header(response, "Link").toString)
+    // models can't be addressed by paths or relative IRIs
+    assertEquals(404, request(alice, "GET", baseUrl + "/acl-test?acl").code)
+    assertEquals(400, request(alice, "GET", baseUrl + "?model=acl-test&acl").code)
+    assertEquals(400, request(alice, "PUT", baseUrl + "?acl", content = turtle("")).code)
   }
 
   @Test
@@ -132,17 +135,17 @@ class ModelAclRestTest {
     assertEquals(404, request(bob, "GET").code)
     // anonymous users are asked to log in
     assertEquals(401, request(Globals.UNKNOWN_USER.getURI, "GET").code)
-    assertEquals(404, request(alice, "GET", baseUrl + "/missing?acl").code)
+    assertEquals(404, request(alice, "GET", baseUrl + "?model=" + java.net.URLEncoder.encode("http://foo.com/models/missing", "UTF-8") + "&acl").code)
   }
 
   @Test
   def modelResponsesAnnounceAcl(): Unit = {
-    val response = request(carl, "GET", baseUrl + "/acl-test")
+    val response = request(carl, "GET", modelUrl)
     assertEquals(200, response.code)
-    assertEquals(Some(s"""<$baseUrl/acl-test?acl>; rel="acl""""), header(response, "Link"))
+    assertEquals(Some(s"""<$aclUrl>; rel="acl""""), header(response, "Link"))
     assertEquals(Some("""user="read", public="""""), header(response, "WAC-Allow"))
     assertEquals(Some("""user="read write append control", public="""""),
-      header(request(alice, "GET", baseUrl + "/acl-test"), "WAC-Allow"))
+      header(request(alice, "GET", modelUrl), "WAC-Allow"))
   }
 
   @Test
