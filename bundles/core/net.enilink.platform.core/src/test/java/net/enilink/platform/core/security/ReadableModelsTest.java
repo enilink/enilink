@@ -1,6 +1,8 @@
 package net.enilink.platform.core.security;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -15,6 +17,7 @@ import com.google.inject.Guice;
 import net.enilink.komma.core.BlankNode;
 import net.enilink.komma.core.IEntityManager;
 import net.enilink.komma.core.IGraph;
+import net.enilink.komma.core.IReference;
 import net.enilink.komma.core.KommaModule;
 import net.enilink.komma.core.LinkedHashGraph;
 import net.enilink.komma.core.Statement;
@@ -118,6 +121,54 @@ public class ReadableModelsTest {
 		modelSet = createModelSet(true);
 		assertEquals(Collections.singletonList(publicModel), readable(SecurityUtil.UNKNOWN_USER));
 		assertEquals(Collections.emptyList(), readable());
+	}
+
+	void grantModelClass(IReference agentProperty, IReference agent, IReference modelClass, IReference mode) {
+		BlankNode auth = new BlankNode();
+		modelSet.getMetaDataManager().add(Arrays.asList(new Statement(auth, WEBACL.PROPERTY_ACCESSTOCLASS, modelClass),
+				new Statement(auth, agentProperty, agent), new Statement(auth, WEBACL.PROPERTY_MODE, mode)));
+	}
+
+	@Test
+	public void everyModelIsReadableOnlyWithAccessToTheModelClass() {
+		modelSet = createModelSet(true);
+		ISecureModelSet sms = (ISecureModelSet) modelSet;
+		// access to single models isn't access to every model, not even for the owner
+		assertFalse(SecurityUtil.isEveryModelReadableBy(sms, Arrays.asList(SecurityUtil.UNKNOWN_USER)));
+		assertFalse(SecurityUtil.isEveryModelReadableBy(sms, Arrays.asList(alice)));
+		assertTrue(SecurityUtil.isEveryModelReadableBy(sms, Arrays.asList(SecurityUtil.SYSTEM_USER)));
+	}
+
+	@Test
+	public void everyModelIsReadableByMembersOfAGroupWithAccessToTheModelClass() {
+		modelSet = createModelSet(true);
+		// like the configurations group-admin.ttl and acl-anonymous-all.ttl
+		URI admins = URIs.createURI("enilink:group:Administrators");
+		modelSet.getMetaDataManager().add(new Statement(admins, FOAF.PROPERTY_MEMBER, SecurityUtil.UNKNOWN_USER));
+		grantModelClass(WEBACL.PROPERTY_AGENT, admins, MODELS.TYPE_MODEL, WEBACL.MODE_CONTROL);
+		ISecureModelSet sms = (ISecureModelSet) modelSet;
+		assertTrue(SecurityUtil.isEveryModelReadableBy(sms, Arrays.asList(SecurityUtil.UNKNOWN_USER)));
+		assertFalse(SecurityUtil.isEveryModelReadableBy(sms, Arrays.asList(bob)));
+		assertTrue(SecurityUtil.isEveryModelReadableBy(sms, Arrays.asList(bob, admins)));
+	}
+
+	@Test
+	public void everyModelIsReadableByAnAgentClassWithReadAccessToTheModelClass() {
+		modelSet = createModelSet(true);
+		grantModelClass(WEBACL.PROPERTY_AGENTCLASS, FOAF.TYPE_AGENT, MODELS.TYPE_MODEL, WEBACL.MODE_READ);
+		assertTrue(((ISecureModelSet) modelSet).isEveryModelReadableBy(SecurityUtil.UNKNOWN_USER));
+		assertTrue(((ISecureModelSet) modelSet).isEveryModelReadableBy(bob));
+	}
+
+	@Test
+	public void everyModelIsNotReadableWithoutReadMode() {
+		modelSet = createModelSet(true);
+		grantModelClass(WEBACL.PROPERTY_AGENTCLASS, FOAF.TYPE_AGENT, MODELS.TYPE_MODEL, WEBACL.MODE_APPEND);
+		// access to another class of models
+		grantModelClass(WEBACL.PROPERTY_AGENT, bob, MODELS.NAMESPACE_URI.appendLocalPart("OtherModel"),
+				WEBACL.MODE_READ);
+		assertFalse(((ISecureModelSet) modelSet).isEveryModelReadableBy(SecurityUtil.UNKNOWN_USER));
+		assertFalse(((ISecureModelSet) modelSet).isEveryModelReadableBy(bob));
 	}
 
 	@Test

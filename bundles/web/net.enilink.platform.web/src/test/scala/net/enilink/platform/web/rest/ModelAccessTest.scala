@@ -66,6 +66,15 @@ class ModelAccessTest {
   }
 
   @Test
+  def missingModelsAreNotFoundForAnonymousUsersWhoMayReadEveryModel(): Unit = {
+    val sms = Mockito.mock(classOf[ISecureModelSet])
+    Mockito.when(sms.isEveryModelReadableBy(Globals.UNKNOWN_USER)).thenReturn(true)
+    // there is nothing to hide, so missing models are answered as such
+    assertEquals(Denial.NotFound, as(Globals.UNKNOWN_USER)(ModelAccess.missing(req("application/json"), Some(sms))))
+    assertEquals(Denial.NotFound, as(Globals.UNKNOWN_USER)(ModelAccess.missing(req(browserAccept), Some(sms))))
+  }
+
+  @Test
   def responsesHaveExpectedStatusAndChallenge(): Unit = {
     def check(denial: Denial, code: Int) = ModelAccess.response(denial, modelUri, List("X-Test" -> "1")) match {
       case r: InMemoryResponse =>

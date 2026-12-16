@@ -21,6 +21,18 @@ public interface ISecureModelSet extends IModelSet {
 	boolean isReadableBy(IReference model, IReference agent);
 
 	/**
+	 * Tests if an agent is allowed to read every model of this set, including
+	 * models that don't exist yet. This is the case if an authorization grants
+	 * the agent read access to the class of all models.
+	 * 
+	 * @param agent
+	 *            The agent identification
+	 * @return <code>true</code> if the agent has read access for all models,
+	 *         else <code>false</code>.
+	 */
+	boolean isEveryModelReadableBy(IReference agent);
+
+	/**
 	 * Returns the agents write mode for a specific model of this set.
 	 * 
 	 * @param model

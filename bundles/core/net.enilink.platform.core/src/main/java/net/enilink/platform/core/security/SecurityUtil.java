@@ -52,6 +52,21 @@ public class SecurityUtil {
 			+ "?acl acl:mode ?mode }" + //
 			"}";
 
+	/**
+	 * Asks if an authorization grants <code>?agent</code> read access to
+	 * <code>?modelClass</code> or one of its super classes, i.e. to all models
+	 * whether they exist or not. Like {@link #isReadableBy}, the modes
+	 * <code>acl:Control</code> and <code>enilink:WriteRestricted</code> include
+	 * read access.
+	 */
+	public static final String QUERY_READ_ALL_MODELS = "prefix acl: <" + WEBACL.NAMESPACE + "> prefix foaf: <"
+			+ FOAF.NAMESPACE + "> prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> " //
+			+ "ask where { " //
+			+ "?modelClass rdfs:subClassOf* ?class . ?acl acl:accessToClass ?class . "
+			+ "{ ?acl acl:agent [ foaf:member* ?agent ] } union { ?agent a [ rdfs:subClassOf* ?agentClass ] . ?acl acl:agentClass ?agentClass } . "
+			+ "?acl acl:mode ?mode . filter (?mode in (acl:Read, acl:Control, <" + ENILINKACL.MODE_WRITERESTRICTED + ">)) "
+			+ "}";
+
 	public static final String QUERY_MEMBER = "prefix foaf: <" + FOAF.NAMESPACE
 			+ "> ask where { ?group foaf:member* ?agent }";
 
@@ -179,6 +194,18 @@ public class SecurityUtil {
 		// checks each agent on its own, as ISecureModelSet caches the results
 		// per agent
 		return agents.stream().anyMatch(agent -> modelSet.isReadableBy(model, agent));
+	}
+
+	/**
+	 * Tests if one of the <code>agents</code> may read every model of
+	 * <code>modelSet</code>, including models that don't exist yet.
+	 *
+	 * @see ISecureModelSet#isEveryModelReadableBy(IReference)
+	 */
+	public static boolean isEveryModelReadableBy(ISecureModelSet modelSet, Collection<? extends IReference> agents) {
+		// checks each agent on its own, as ISecureModelSet caches the results
+		// per agent
+		return agents.stream().anyMatch(modelSet::isEveryModelReadableBy);
 	}
 
 	/**

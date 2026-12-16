@@ -15,6 +15,7 @@ import net.enilink.komma.dm.IDataManager;
 import net.enilink.komma.em.ThreadLocalDataManager;
 import net.enilink.komma.model.IModel;
 import net.enilink.komma.model.IModelSet;
+import net.enilink.komma.model.MODELS;
 import net.enilink.komma.model.concepts.ModelSet;
 import net.enilink.komma.model.event.IStatementNotification;
 import net.enilink.vocab.acl.ENILINKACL;
@@ -154,6 +155,18 @@ public abstract class SecureModelSetSupport implements IModelSet.Internal, ISecu
 					.orElse(false);
 		}
 		return isReadable;
+	}
+
+	@Override
+	@Cacheable
+	public boolean isEveryModelReadableBy(IReference agent) {
+		if (SecurityUtil.SYSTEM_USER.equals(agent)) {
+			return true;
+		}
+		return getMetaDataManager().createQuery(SecurityUtil.QUERY_READ_ALL_MODELS, false)
+				.setParameter("agent", agent)
+				.setParameter("modelClass", MODELS.TYPE_MODEL)
+				.getBooleanResult();
 	}
 
 	@Override

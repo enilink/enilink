@@ -2,7 +2,7 @@ package net.enilink.platform.lift.util
 
 import net.enilink.komma.core.URI
 import net.enilink.komma.model.IModelSet
-import net.enilink.platform.core.security.ISecureModelSet
+import net.enilink.platform.core.security.{ISecureModelSet, SecurityUtil}
 import net.enilink.platform.lift.sitemap.Menus
 import net.liftweb.common.Full
 import net.liftweb.http.{InMemoryResponse, LiftResponse, LiftRules, RedirectResponse, Req, S}
@@ -16,7 +16,8 @@ import net.liftweb.util.Helpers.urlEncode
  *  - Logged-in users get `404 Not Found`, so that the existence of models isn't revealed.
  *
  * For anonymous users, missing models in a secure model set are answered like unreadable ones. Otherwise the
- * response would reveal which models exist.
+ * response would reveal which models exist. If anonymous users may read every model, nothing is hidden from them
+ * and missing models are answered with `404 Not Found`.
  */
 object ModelAccess {
   enum Denial {
@@ -47,12 +48,16 @@ object ModelAccess {
 
   /**
    * How to answer a request for a model that doesn't exist. Anonymous users of a secure model set get the same
-   * answer as for unreadable models, everybody else gets `404 Not Found`.
+   * answer as for unreadable models, unless they may read every model. Everybody else gets `404 Not Found`.
    */
   def missing(req: Req, modelSet: Option[IModelSet]): Denial = modelSet match {
-    case Some(_: ISecureModelSet) if isAnonymous => denial(req)
+    case Some(sms: ISecureModelSet) if isAnonymous && !mayReadEveryModel(sms) => denial(req)
     case _ => Denial.NotFound
   }
+
+  /** Tests if the current user may read every model of the model set, including models that don't exist. */
+  private def mayReadEveryModel(modelSet: ISecureModelSet): Boolean =
+    SecurityUtil.isEveryModelReadableBy(modelSet, SecurityUtil.getAgents(Globals.contextUser.vend.getURI))
 
   /** URL of the login page that returns to the given absolute URL of this application afterwards. */
   def loginUrl(returnTo: String): String =
