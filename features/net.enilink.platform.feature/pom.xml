@@ -59,6 +59,18 @@
 		</dependency>
 		<dependency>
 			<groupId>net.enilink.platform</groupId>
+			<artifactId>net.enilink.platform.ldp</artifactId>
+			<version>${project.version}</version>
+			<exclusions>
+				<!-- its dependencies are already provided by net.enilink.platform.web -->
+				<exclusion>
+					<groupId>*</groupId>
+					<artifactId>*</artifactId>
+				</exclusion>
+			</exclusions>
+		</dependency>
+		<dependency>
+			<groupId>net.enilink.platform</groupId>
 			<artifactId>net.enilink.platform.security.oidc</artifactId>
 			<version>${project.version}</version>
 			<exclusions>
