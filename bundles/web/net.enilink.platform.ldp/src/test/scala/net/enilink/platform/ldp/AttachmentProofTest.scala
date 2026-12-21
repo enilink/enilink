@@ -22,7 +22,11 @@ class AttachmentProofTest {
     assertTrue(AttachmentProof.verify(store, model, key, proof))
     assertFalse(AttachmentProof.verify(store, other, key, proof))
     assertFalse(AttachmentProof.verify(store, model, otherKey, proof))
-    assertFalse(AttachmentProof.verify(store, model, key, proof.dropRight(1) + (if (proof.last == 'A') "B" else "A")))
+    // change the first character of the HMAC, since the decoder ignores the unused low bits of the last one
+    val scheme = "hmac-sha256:"
+    val hmac = proof.substring(scheme.length)
+    val changed = scheme + (if (hmac.head == 'A') "B" else "A") + hmac.tail
+    assertFalse(AttachmentProof.verify(store, model, key, changed))
     assertFalse(AttachmentProof.verify(store, model, key, "hmac-sha256:%%%"))
     assertFalse(AttachmentProof.verify(store, model, key, null))
   }
